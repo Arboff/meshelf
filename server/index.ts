@@ -43,6 +43,8 @@ const app = buildApp({ store, auth, maxBytes, proxies, publicUrl, dist: path.joi
 await app.listen({ port, host: '0.0.0.0' });
 console.log(`Meshelf is ready on http://localhost:${port} (${store.list(true).length} models)`);
 
+void store.prepare();
+
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     setTimeout(() => process.exit(0), 5000).unref();

@@ -1,5 +1,7 @@
+import { completePrint } from '../shared/defaults.ts';
+import { MAX_SCALE, MIN_SCALE } from '../shared/scale.ts';
 import { UNITS, type Measurement, type ModelPatch, type PrintSettings, type Settings, type Unit, type Vec3 } from '../shared/types.ts';
-import { UserError } from './store.ts';
+import { UserError } from './errors.ts';
 
 const bad = (what: string): never => {
   throw new UserError(400, `${what} is not valid.`);
@@ -57,8 +59,7 @@ function measurement(v: unknown): Measurement {
 
 function print(v: unknown): PrintSettings {
   if (!isObject(v) || !isObject(v.filament) || !isObject(v.resin)) return bad('The print settings');
-  const f = v.filament;
-  const r = v.resin;
+  const { filament: f, resin: r } = completePrint(v);
   const what = 'A print setting';
   return {
     process: v.process === 'resin' ? 'resin' : 'filament',
@@ -73,6 +74,8 @@ function print(v: unknown): PrintSettings {
       topBottomLayers: num(f.topBottomLayers, 0, 100, what),
       infill: num(f.infill, 0, 100, what),
       supports: bool(f.supports, what),
+      speed: num(f.speed, 1, 2000, what),
+      acceleration: num(f.acceleration, 10, 100_000, what),
     },
     resin: {
       material: text(r.material, 60, what),
@@ -81,6 +84,11 @@ function print(v: unknown): PrintSettings {
       hollow: bool(r.hollow, what),
       wall: num(r.wall, 0.1, 100, what),
       supportPct: num(r.supportPct, 0, 200, what),
+      layerHeight: num(r.layerHeight, 0.005, 1, what),
+      exposure: num(r.exposure, 0.1, 600, what),
+      bottomExposure: num(r.bottomExposure, 0.1, 600, what),
+      bottomLayers: num(r.bottomLayers, 0, 100, what),
+      lift: num(r.lift, 0, 600, what),
     },
   };
 }
@@ -118,6 +126,11 @@ export function modelPatch(body: unknown): ModelPatch {
     const length = Math.hypot(...(q as number[]));
     if (length < 1e-6) return bad('The orientation');
     patch.orientation = q.map((n) => n / length) as [number, number, number, number];
+  }
+  if ('scale' in body) {
+    const scale = vec(body.scale, 'The size');
+    if (!scale.every((s) => s >= MIN_SCALE && s <= MAX_SCALE)) return bad('The size');
+    patch.scale = scale;
   }
   if ('print' in body) patch.print = body.print === null ? null : print(body.print);
   if ('measurements' in body) {

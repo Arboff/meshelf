@@ -31,3 +31,12 @@ export function bytes(n: number) {
   if (n < 1024 ** 2) return `${Math.round(n / 1024)} KB`;
   return `${trim(n / 1024 ** 2, 1)} MB`;
 }
+
+/** How long something takes, as short as it can be said: 50 s, 45 min, 1 h 29 min, 2 days 3 h. */
+export function duration(seconds: number) {
+  if (seconds < 59.5) return `${Math.round(seconds)} s`;
+  const minutes = Math.round(seconds / 60), hours = Math.floor(minutes / 60);
+  if (!hours) return `${minutes} min`;
+  if (hours < 48) return `${hours} h ${minutes % 60} min`;
+  return `${Math.floor(hours / 24)} days ${hours % 24} h`;
+}

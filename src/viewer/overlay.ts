@@ -1,5 +1,6 @@
 import { Vector3, type Camera } from 'three';
 import type { Measurement } from '../../shared/types.ts';
+import type { Box } from './crop.ts';
 import { length, type DisplayUnit } from './format.ts';
 import { valueOf, vec } from './measure.ts';
 
@@ -24,7 +25,7 @@ export interface OverlayScene {
   draft: { points: Vector3[]; preview: Measurement | null; snap: { at: Vector3; kind: SnapKind } | null } | null;
 }
 
-interface Point {
+export interface Point {
   x: number;
   y: number;
 }
@@ -36,6 +37,8 @@ export class Overlay {
   /** Where the dimension texts are, so that measurements keep off them. */
   private texts: { x: number; y: number; w: number; h: number }[] = [];
   private labels: { text: string; at: Point; strong: boolean; faded: boolean }[] = [];
+  /** The box around everything drawn. */
+  readonly seen: Box = { l: Infinity, t: Infinity, r: -Infinity, b: -Infinity };
 
   constructor(ctx: CanvasRenderingContext2D, scene: OverlayScene) {
     this.ctx = ctx;
@@ -51,6 +54,14 @@ export class Overlay {
     for (const m of list) this.measurement(m, m.id === s.selected, s.selected !== null && m.id !== s.selected);
     if (s.draft) this.draft(s.draft);
     this.drawLabels();
+  }
+
+  private mark(x: number, y: number, rx = 2, ry = rx) {
+    const { seen } = this;
+    seen.l = Math.min(seen.l, x - rx);
+    seen.t = Math.min(seen.t, y - ry);
+    seen.r = Math.max(seen.r, x + rx);
+    seen.b = Math.max(seen.b, y + ry);
   }
 
   private project(world: Vector3): Point | null {
@@ -73,7 +84,11 @@ export class Overlay {
     const { ctx } = this;
     if (points.some((p) => !p)) return;
     ctx.beginPath();
-    points.forEach((p, i) => (i ? ctx.lineTo(p!.x, p!.y) : ctx.moveTo(p!.x, p!.y)));
+    points.forEach((p, i) => {
+      if (i) ctx.lineTo(p!.x, p!.y);
+      else ctx.moveTo(p!.x, p!.y);
+      this.mark(p!.x, p!.y);
+    });
     ctx.setLineDash(dash);
     ctx.strokeStyle = this.s.dark ? 'rgba(0,0,0,0.35)' : 'rgba(255,255,255,0.7)';
     ctx.lineWidth = width + 2.5;
@@ -98,6 +113,7 @@ export class Overlay {
   private dot(p: Point | null, color: string, r = 3.5) {
     if (!p) return;
     const { ctx } = this;
+    this.mark(p.x, p.y, r + 1);
     ctx.beginPath();
     ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
     ctx.fillStyle = color;
@@ -123,6 +139,7 @@ export class Overlay {
       const shift = [0, 1, -1, 2, -2, 3, -3, 4, -4].find((n) => clear(at.y + n * 13)) ?? 0;
       const y = Math.min(Math.max(at.y + shift * 13, h / 2 + 4), s.height - h / 2 - 4);
       placed.push({ x, y, w, h });
+      this.mark(x, y, w / 2, h / 2);
       ctx.globalAlpha = faded ? 0.55 : 1;
       ctx.beginPath();
       ctx.roundRect(x - w / 2, y - h / 2, w, h, 4);
@@ -287,6 +304,7 @@ export class Overlay {
     if (!p || !q || !a0 || !a1 || !b0 || !b1) return;
     const span = Math.hypot(q.x - p.x, q.y - p.y);
     if (span < 4) return;
+    for (const end of [p, q, a1, b1]) this.mark(end.x, end.y);
     const color = this.ink;
     ctx.strokeStyle = color;
     ctx.lineWidth = 1;
@@ -320,6 +338,7 @@ export class Overlay {
     ctx.rotate(angle);
     const c = Math.abs(Math.cos(angle)), d = Math.abs(Math.sin(angle));
     this.texts.push({ ...at, w: wide * c + 14 * d, h: wide * d + 14 * c });
+    this.mark(at.x, at.y, (wide * c + 14 * d) / 2 + 3, (wide * d + 14 * c) / 2 + 3);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.strokeStyle = s.dark ? 'rgba(20,50,44,0.92)' : 'rgba(240,245,243,0.95)';

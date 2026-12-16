@@ -36,6 +36,9 @@ export interface FilamentSettings {
   topBottomLayers: number;
   infill: number; // 0..100
   supports: boolean;
+  /** Set speed in mm/s; walls are printed somewhat slower. */
+  speed: number;
+  acceleration: number; // mm/s2
 }
 
 export interface ResinSettings {
@@ -45,6 +48,13 @@ export interface ResinSettings {
   hollow: boolean;
   wall: number; // mm
   supportPct: number; // 0..100
+  layerHeight: number; // mm
+  /** Seconds of light for each layer, and for the first few, which have to stick to the plate. */
+  exposure: number;
+  bottomExposure: number;
+  bottomLayers: number;
+  /** Seconds between two layers, for lifting the plate and letting the resin flow back. */
+  lift: number;
 }
 
 export interface PrintSettings {
@@ -85,6 +95,9 @@ export interface Model {
   color: string;
   /** Quaternion that turns the file into the way it sits on the plate. */
   orientation: [number, number, number, number];
+  /** How much larger than the file the model is, along the file's own axes. The file itself is never changed. */
+  scale: Vec3;
+  /** At the saved size, so with `scale` already counted in. */
   stats: StlStats;
   print: PrintSettings | null;
   measurements: Measurement[];
@@ -94,12 +107,12 @@ export interface Model {
 }
 
 export type ModelPatch = Partial<
-  Pick<Model, 'name' | 'private' | 'folder' | 'tags' | 'notes' | 'units' | 'color' | 'orientation' | 'print' | 'measurements'>
+  Pick<Model, 'name' | 'private' | 'folder' | 'tags' | 'notes' | 'units' | 'color' | 'orientation' | 'scale' | 'print' | 'measurements'>
 >;
 
 /** What a shared link shows: the model itself, and nothing about the rest of the library. */
 export interface SharedModel {
-  model: Pick<Model, 'name' | 'fileName' | 'size' | 'units' | 'color' | 'orientation' | 'stats' | 'measurements'>;
+  model: Pick<Model, 'name' | 'fileName' | 'size' | 'sha256' | 'units' | 'color' | 'orientation' | 'scale' | 'stats' | 'measurements'>;
   look: LookSettings;
   displayUnit: Settings['displayUnit'];
 }

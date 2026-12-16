@@ -3,10 +3,11 @@ import { test } from 'node:test';
 import { BufferAttribute, BufferGeometry } from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
 import { DEFAULT_SETTINGS } from '../shared/defaults.ts';
-import { parseStl } from '../shared/stl.ts';
+import { centred, packMesh, unpackMesh, weld } from '../shared/mesh.ts';
+import { parseStl, StatsBuilder } from '../shared/stl.ts';
 import type { PrintSettings, Vec3 } from '../shared/types.ts';
 import { estimate, solidVolume } from '../src/viewer/estimate.ts';
-import { buildTopology, centreMesh, CircleFinder, sampleSolid } from '../src/viewer/mesh-core.ts';
+import { buildTopology, CircleFinder, sampleSolid } from '../src/viewer/mesh-core.ts';
 import { asciiStl, binaryStl, box, cylinder, plateWithHole, sphere } from './shapes.ts';
 
 const Z_UP: { x: Vec3; y: Vec3; z: Vec3 } = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
@@ -14,7 +15,10 @@ const near = (actual: number, expected: number, percent: number, what = '') =>
   assert.ok(Math.abs(actual - expected) <= (Math.abs(expected) * percent) / 100, `${what} expected ${expected}, got ${actual}`);
 
 function load(values: number[], bytes: Uint8Array<ArrayBuffer> = binaryStl(values)) {
-  const mesh = centreMesh(parseStl(bytes.buffer));
+  const corners = parseStl(bytes.buffer);
+  const counted = new StatsBuilder();
+  for (let i = 0; i < corners.length; i += 9) counted.add(...(corners.slice(i, i + 9) as unknown as Parameters<StatsBuilder['add']>));
+  const mesh = { ...centred(corners), stats: counted.finish() };
   const geometry = new BufferGeometry().setAttribute('position', new BufferAttribute(mesh.positions, 3));
   const bvh = new MeshBVH(geometry, { indirect: true });
   const half = mesh.stats.max.map((hi, k) => (hi - mesh.stats.min[k]) / 2) as Vec3;
@@ -137,4 +141,19 @@ test('one click on a hole finds its diameter', () => {
     assert.ok(Math.abs(circle.normal.z) > 0.9999);
   }
   assert.equal(holes, 96, 'both rims, and none of the straight edges');
+});
+
+test('the compact copy for the viewer gives back every triangle exactly', () => {
+  for (const values of [box(20, 30, 40, [100, 200, 300]), sphere(17.3), plateWithHole(40, 40, 5, 8), cylinder(5, 9)]) {
+    const { positions, center } = centred(parseStl(binaryStl(values).buffer));
+    const packed = packMesh(positions, center);
+    const back = unpackMesh(packed.buffer);
+    assert.deepEqual(back.positions, positions);
+    assert.deepEqual(back.center, center);
+    const direct = weld(positions, 0);
+    assert.deepEqual(back.corner, direct.corner);
+    assert.deepEqual(back.vertexCorner, direct.vertexCorner);
+    assert.ok(packed.length < binaryStl(values).length / 2);
+  }
+  assert.throws(() => unpackMesh(packMesh(new Float32Array(9), [0, 0, 0]).buffer.slice(0, 50)), /incomplete/);
 });

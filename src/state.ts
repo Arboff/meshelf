@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { DEFAULT_SETTINGS } from '../shared/defaults.ts';
-import type { Folder, Model, ModelPatch, Session, Settings, Unit } from '../shared/types.ts';
+import type { Folder, Model, ModelPatch, Session, Settings, Unit, Vec3 } from '../shared/types.ts';
 import { api, ApiError, whenSignedOut } from './api.ts';
 import { queueThumb } from './thumbs.ts';
 
@@ -165,6 +165,23 @@ export async function patchModel(id: string, patch: ModelPatch): Promise<boolean
     const undo = Object.fromEntries(Object.keys(patch).map((key) => [key, before[key as keyof Model]]));
     const now = state.models?.find((m) => m.id === id);
     if (now) putModel({ ...now, ...undo });
+    complain(error);
+    return false;
+  }
+}
+
+/** Saves a new size. The server works out the volume again, so this shows the result only once it is there. */
+export async function resizeModel({ id, scale: before, measurements }: Model, scale: Vec3): Promise<boolean> {
+  try {
+    const saved = await api.patch(id, { scale });
+    putModel(saved);
+    const lost = measurements.length - saved.measurements.length;
+    toast(lost ? `Size saved. ${lost === 1 ? 'One diameter was' : `${lost} diameters were`} removed, because the hole is no longer round.` : 'Size saved.', {
+      label: 'Undo',
+      run: () => void api.patch(id, { scale: before }).then((back) => (lost ? api.patch(id, { measurements }) : back)).then(putModel, complain),
+    });
+    return true;
+  } catch (error) {
     complain(error);
     return false;
   }

@@ -37,13 +37,17 @@ import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
 import { MeshBVH } from 'three-mesh-bvh';
 import { MM_PER, type LookSettings, type Measurement, type Unit, type Vec3 } from '../../shared/types.ts';
+import type { MeshFile } from '../meshes.ts';
 import type { DisplayUnit } from './format.ts';
 import { BACKGROUNDS, FINISHES, hatchTexture, layerUniforms, LIGHTS, pick as choose, surfaceMaterial } from './look.ts';
+import { finishPicture, toFile } from '../picture.ts';
+import { cropTo } from './crop.ts';
 import { tuple, type Tool } from './measure.ts';
-import { CircleFinder, circleThrough, type Samples, type Topology } from './mesh-core.ts';
+import { buildTopology, CircleFinder, circleThrough, type Samples, type Topology } from './mesh-core.ts';
 import type { WorkerReply, WorkerRequest } from './mesh.worker.ts';
-import { Overlay, type SnapKind } from './overlay.ts';
+import { Overlay, type Point, type SnapKind } from './overlay.ts';
 import { Plate } from './plate.ts';
+import { part } from '../update.ts';
 
 export type ViewName = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'left' | 'right';
 
@@ -61,6 +65,8 @@ export interface Placement {
   units: Unit;
   orientation: [number, number, number, number];
   color: string;
+  /** A size being tried out, on top of the one the model was loaded at. */
+  stretch?: Vec3;
 }
 
 export interface Section {
@@ -86,6 +92,15 @@ interface Pick {
   circle: Measurement | null;
 }
 
+export interface StandIn {
+  group: Group;
+  bounds: { min: Vector3; max: Vector3 };
+  /** Whether it stands on the build plate that is there anyway. */
+  plate: boolean;
+  /** Whether it is better seen from the side than from above. */
+  low: boolean;
+}
+
 const FOV = 30;
 const TAN = Math.tan((FOV * Math.PI) / 360);
 const LOUPE = { size: 132, zoom: 2.6, gap: 46 };
@@ -103,7 +118,14 @@ export class Viewer {
   private orthographic = new OrthographicCamera(-1, 1, 1, -1, 0.1, 1000);
   private controls: OrbitControls;
   private worker: Worker | null = null;
+  private job = 0;
+  /** True while the worker is busy with a model. */
+  private working = false;
+  private lost: (error: Error) => void = () => {};
+  private heard: (data: WorkerReply) => void = () => {};
   private resize: ResizeObserver;
+  /** False once the browser has taken the graphics away from this viewer. */
+  usable = true;
 
   private root = new Group();
   private body: Mesh | null = null;
@@ -135,6 +157,10 @@ export class Viewer {
   private bvh: MeshBVH | null = null;
   private circles: CircleFinder | null = null;
   private bounds: { min: Vector3; max: Vector3 } | null = null;
+  /** Shown instead of the model, such as a simulation of how it is printed. */
+  private standIn: StandIn | null = null;
+  /** The angle the model was seen from before something took its place. */
+  private before: Vector3 | null = null;
   private radius = 50;
   /** Strips at the sides and at top and bottom that buttons cover, in pixels. */
   private covered = { left: 0, right: 0, top: 0, bottom: 0 };
@@ -169,6 +195,8 @@ export class Viewer {
     this.renderer = new WebGLRenderer({ canvas: this.canvas, antialias: true, alpha: true, stencil: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     this.renderer.toneMapping = NeutralToneMapping;
+    // Checking shaders means waiting for them; they were checked while this was built.
+    this.renderer.debug.checkShaderErrors = import.meta.env.DEV;
     this.renderer.localClippingEnabled = true;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = PCFShadowMap;
@@ -233,7 +261,11 @@ export class Viewer {
     this.canvas.addEventListener('pointercancel', this.onCancel);
     this.canvas.addEventListener('pointerleave', this.onLeave);
     this.canvas.addEventListener('dblclick', this.onDouble);
+    this.canvas.addEventListener('webglcontextlost', () => {
+      this.usable = false;
+    });
     this.canvas.addEventListener('webglcontextrestored', this.invalidate);
+    this.startWorker();
 
     this.resize = new ResizeObserver(() => this.fitCanvas());
     this.resize.observe(host);
@@ -252,11 +284,34 @@ export class Viewer {
 
   // --- Loading ---------------------------------------------------------------
 
-  /** Resolves once the model is on screen. Measuring works once `searchable` settles. */
-  async load(buffer: ArrayBuffer, withSearch = true): Promise<{ searchable: Promise<void>; openEdges: number }> {
+  private startWorker() {
     this.worker?.terminate();
     const worker = new Worker(new URL('./mesh.worker.ts', import.meta.url), { type: 'module' });
     this.worker = worker;
+    this.working = false;
+    worker.onerror = (event) => {
+      if (worker !== this.worker) return;
+      this.worker = null;
+      const failed = () => this.lost(new Error('The model could not be prepared on this device.'));
+      // Without a message, the script itself did not arrive. That happens to a tab left open over an update.
+      if (event.message) failed();
+      else void part(() => Promise.reject(new Error())).catch(failed);
+    };
+    worker.onmessage = ({ data }: MessageEvent<WorkerReply>) => {
+      if (data.job === this.job) this.heard(data);
+    };
+  }
+
+  /** Resolves once the model is on screen. Measuring works once `searchable` settles. */
+  async load(
+    { buffer, packed }: MeshFile,
+    { scale = [1, 1, 1], withSearch = true, keepView = false }: { scale?: Vec3; withSearch?: boolean; keepView?: boolean } = {},
+  ): Promise<{ searchable: Promise<void>; openEdges: number }> {
+    // Still busy with a model nobody is waiting for: a new worker is quicker than its leftovers.
+    if (!this.worker || this.working) this.startWorker();
+    const worker = this.worker!;
+    const job = ++this.job;
+    this.working = true;
     let found!: () => void, lost!: (e: Error) => void;
     const searchable = new Promise<void>((resolve, reject) => {
       found = resolve;
@@ -266,18 +321,21 @@ export class Viewer {
     const openEdges = await new Promise<number>((resolve, reject) => {
       const fail = (message: string) => {
         const error = new Error(message);
+        this.working = false;
         reject(error);
         lost(error);
         for (const w of this.waiting.values()) w.reject(error);
         this.waiting.clear();
       };
-      worker.onerror = () => fail('The model could not be prepared on this device.');
-      worker.onmessage = ({ data }: MessageEvent<WorkerReply>) => {
+      this.lost = (error) => fail(error.message);
+      this.heard = (data) => {
         if (this.disposed) return;
         if (data.type === 'mesh') {
-          this.setMesh(data.positions, data.topology);
+          this.working = withSearch;
+          this.setMesh(data.positions, data.topology, keepView);
           resolve(data.topology.openEdges);
         } else if (data.type === 'search') {
+          this.working = false;
           this.bvh = MeshBVH.deserialize(data.bvh, this.body!.geometry, { setIndex: false });
           found();
         } else if (data.type === 'samples') {
@@ -285,12 +343,12 @@ export class Viewer {
           this.waiting.delete(data.key);
         } else fail(data.message);
       };
-      worker.postMessage({ type: 'load', buffer, withSearch } satisfies WorkerRequest, [buffer]);
+      worker.postMessage({ type: 'load', job, buffer, packed, scale, withSearch } satisfies WorkerRequest, [buffer]);
     });
     return { searchable, openEdges };
   }
 
-  private setMesh(positions: Float32Array<ArrayBuffer>, topology: Topology) {
+  private setMesh(positions: Float32Array<ArrayBuffer>, topology: Topology, keepView: boolean) {
     this.clearMesh();
     this.positions = positions;
     this.topology = topology;
@@ -333,12 +391,15 @@ export class Viewer {
       this.stencils.push(mesh);
       this.root.add(mesh);
     }
+    this.placement = { ...this.placement, stretch: undefined };
     this.applyPlacement();
     this.applyLook();
-    this.view('iso', false);
+    if (keepView) this.fit(false);
+    else this.view('iso', false);
   }
 
   private clearMesh() {
+    this.positions = this.topology = this.bounds = null;
     this.bvh = null;
     this.circles = null;
     this.body?.geometry.dispose();
@@ -350,6 +411,56 @@ export class Viewer {
     this.lines = null;
   }
 
+  /** Puts the viewer into a page. */
+  attach(host: HTMLElement, events: ViewerEvents) {
+    this.host = host;
+    this.events = events;
+    this.covered = { left: 0, right: 0, top: 0, bottom: 0 };
+    this.fitted = true;
+    host.append(this.canvas, this.overlayCanvas);
+    this.resize.observe(host);
+    this.fitCanvas();
+  }
+
+  /** Takes it out again and lets go of the model, ready for the next one. */
+  detach() {
+    this.stopMotion();
+    cancelAnimationFrame(this.aimed);
+    cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    if (this.press) clearTimeout(this.press.timer);
+    this.press = null;
+    this.controls.enabled = true;
+    this.events = {};
+    this.job++;
+    if (this.working) this.startWorker();
+    this.waiting.clear();
+    this.tool = null;
+    this.points = [];
+    this.hover = null;
+    this.loupe = null;
+    this.canvas.style.cursor = '';
+    this.measurements = [];
+    this.selected = null;
+    this.section = null;
+    if (this.standIn) this.scene.remove(this.standIn.group);
+    this.standIn = this.before = null;
+    this.root.visible = true;
+    this.clearMesh();
+    this.applySection();
+    this.resize.disconnect();
+    this.host = document.createElement('div');
+    this.host.append(this.canvas, this.overlayCanvas);
+  }
+
+  /** Has the graphics card prepare everything a first model will need. */
+  warm(look: LookSettings) {
+    const positions = new Float32Array([0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    this.look = look;
+    this.setMesh(positions, buildTopology(positions), false);
+    this.renderer.compile(this.scene, this.camera);
+  }
+
   // --- State from the interface ------------------------------------------------
 
   setPlacement(next: Placement) {
@@ -359,6 +470,9 @@ export class Viewer {
     if (moved) {
       this.applyPlacement();
       if (this.bounds) this.view('iso', false);
+    } else if (before.stretch?.join() !== next.stretch?.join()) {
+      this.applyPlacement();
+      if (this.bounds) this.fit(false);
     }
     this.applyLook();
   }
@@ -419,6 +533,7 @@ export class Viewer {
     if (!positions || !topology) return;
     root.quaternion.fromArray(this.placement.orientation);
     root.scale.setScalar(this.mm);
+    if (this.placement.stretch) root.scale.multiply(new Vector3(...this.placement.stretch));
     root.position.set(0, 0, 0);
     root.updateMatrixWorld(true);
     const min = new Vector3(Infinity, Infinity, Infinity), max = min.clone().negate();
@@ -434,8 +549,19 @@ export class Viewer {
     min.add(root.position);
     max.add(root.position);
     this.bounds = { min, max };
-    this.radius = Math.max(max.distanceTo(min) / 2, 1e-6);
+    this.uniforms.uBed.value = Math.max((max.z - min.z) * 1e-3, 1e-6);
+    this.setLights();
+    this.applySection();
+  }
 
+  /** What there is to look at: the model, or what stands in for it. */
+  private get framed() {
+    return this.standIn?.bounds ?? this.bounds;
+  }
+
+  private setLights() {
+    const { min, max } = this.framed!;
+    this.radius = Math.max(max.distanceTo(min) / 2, 1e-6);
     const r = this.radius;
     const center = min.clone().add(max).multiplyScalar(0.5);
     this.keyLight.position.copy(center).add(new Vector3(-0.55, -0.75, 1.5).multiplyScalar(r * 3));
@@ -448,8 +574,41 @@ export class Viewer {
     s.far = r * 9;
     s.updateProjectionMatrix();
     this.keyLight.shadow.normalBias = r * 0.004;
-    this.uniforms.uBed.value = Math.max((max.z - min.z) * 1e-3, 1e-6);
-    this.applySection();
+  }
+
+  /** Puts something in the place of the model, or with null brings the model back. */
+  setStandIn(next: StandIn | null, fit = true) {
+    if (this.standIn) this.scene.remove(this.standIn.group);
+    this.standIn = next;
+    this.root.visible = !next;
+    if (next) this.scene.add(next.group);
+    if (this.bounds) {
+      this.setLights();
+      this.applySection();
+      if (fit) {
+        const angle = (this.before ??= this.direction).clone();
+        if (next?.low) angle.setZ(Math.min(angle.z, 0.3 * Math.hypot(angle.x, angle.y) || 0.3));
+        this.flyTo(angle.normalize(), false);
+        if (!next) this.before = null;
+      }
+    }
+    this.renderer.shadowMap.needsUpdate = true;
+    this.invalidate();
+  }
+
+  get clipping() {
+    return this.clip;
+  }
+  get geometry() {
+    return this.body?.geometry ?? null;
+  }
+
+  /** The model as it lies on the plate, for working on it elsewhere. Nothing here may be changed. */
+  shape() {
+    const { positions, topology, bounds } = this;
+    if (!positions || !topology || !bounds) return null;
+    const { corner, vertexCorner } = topology;
+    return { positions, corner, vertexCorner, matrix: this.root.matrixWorld.toArray(), size: bounds.max.clone().sub(bounds.min) };
   }
 
   private applyLook() {
@@ -520,7 +679,7 @@ export class Viewer {
     const on = section !== null && bounds !== null;
     const changed = on !== clip.length > 0;
     clip.length = 0;
-    const filled = on && display !== 'wire' && display !== 'xray';
+    const filled = on && display !== 'wire' && display !== 'xray' && !this.standIn;
     cap.visible = filled;
     for (const mesh of this.stencils) mesh.visible = filled;
     if (on) {
@@ -547,12 +706,12 @@ export class Viewer {
   // --- Camera ------------------------------------------------------------------
 
   view(name: ViewName, animate = true) {
-    if (this.bounds) this.flyTo(new Vector3(...VIEW_DIRECTIONS[name]).normalize(), animate);
+    if (this.framed) this.flyTo(new Vector3(...VIEW_DIRECTIONS[name]).normalize(), animate);
   }
 
   /** Keeps the angle and brings the whole model back into view. */
-  fit() {
-    if (this.bounds) this.flyTo(this.direction, true);
+  fit(animate = true) {
+    if (this.framed) this.flyTo(this.direction, animate);
   }
 
   private get direction() {
@@ -566,7 +725,7 @@ export class Viewer {
   }
 
   private flyTo(direction: Vector3, animate: boolean) {
-    const { min, max } = this.bounds!;
+    const { min, max } = this.framed!;
     const target = min.clone().add(max).multiplyScalar(0.5);
     const distance = this.framing(direction, target);
     this.stopMotion();
@@ -609,7 +768,7 @@ export class Viewer {
 
   /** Distance at which every corner of the model, plus room for its dimensions, fits the window. */
   private framing(direction: Vector3, target: Vector3) {
-    const { min, max } = this.bounds!;
+    const { min, max } = this.framed!;
     const up = Math.abs(direction.z) > 0.9999 ? new Vector3(0, 1, 0) : new Vector3(0, 0, 1);
     const inverse = new Matrix4().lookAt(direction, new Vector3(), up).invert();
     const { clientWidth: w, clientHeight: h } = this.host;
@@ -643,10 +802,11 @@ export class Viewer {
     this.overlayCanvas.height = Math.round(h * ratio);
     this.setAspect(w / h);
     // Opening a panel changes the shape of the window; keep the model filling it by the same amount.
-    if (this.bounds && this.fitted && !this.motion) {
-      const center = this.bounds.min.clone().add(this.bounds.max).multiplyScalar(0.5);
+    const { framed } = this;
+    if (framed && this.fitted && !this.motion) {
+      const center = framed.min.clone().add(framed.max).multiplyScalar(0.5);
       this.place(this.direction, center, this.framing(this.direction, center));
-    } else if (this.bounds && !this.motion) {
+    } else if (framed && !this.motion) {
       const room = (aspect: number) => Math.min(aspect, 1.25);
       this.place(this.direction, this.controls.target.clone(), (this.viewDistance * room(before)) / room(w / h));
     }
@@ -701,7 +861,8 @@ export class Viewer {
     const pixel = (2 * TAN * this.viewDistance) / Math.max(this.host.clientHeight, 1);
     this.uniforms.uLayer.value = this.layered ? Math.max(this.layerHeight, pixel * 4.5) : 0;
     // Seen from below, the plate would hide the part.
-    this.plate.visible = camera === this.perspective ? camera.position.z > 0 : this.direction.z > -0.001;
+    const above = camera === this.perspective ? camera.position.z > 0 : this.direction.z > -0.001;
+    this.plate.visible = above && this.standIn?.plate !== false;
   }
 
   private render() {
@@ -719,9 +880,9 @@ export class Viewer {
   }
 
   private drawOverlay(ctx: CanvasRenderingContext2D, width: number, height: number, withDraft: boolean) {
-    if (!this.bounds || !this.look) return;
+    if (!this.bounds || !this.look || this.standIn) return null;
     const active = withDraft && this.tool !== null && (this.points.length > 0 || this.hover !== null);
-    new Overlay(ctx, {
+    const overlay = new Overlay(ctx, {
       camera: this.camera,
       width,
       height,
@@ -731,7 +892,8 @@ export class Viewer {
       toWorld: (p) => this.root.localToWorld(p.clone()),
       bounds: this.bounds,
       dims: this.look.dims,
-      measurements: this.measurements,
+      // Their values belong to the saved size, so they wait while another one is being tried.
+      measurements: this.placement.stretch ? [] : this.measurements,
       selected: this.selected,
       draft: active
         ? {
@@ -740,7 +902,9 @@ export class Viewer {
             snap: this.hover ? { at: this.hover.point, kind: this.hover.kind } : null,
           }
         : null,
-    }).draw();
+    });
+    overlay.draw();
+    return overlay.seen;
   }
 
   /** Draws the patch under the finger enlarged into a corner of the canvas, and copies it out. */
@@ -806,41 +970,140 @@ export class Viewer {
   }
 
   /** Draws the current view into an image, at any size. */
-  async snapshot(options: { scale: number; transparent: boolean; type: string; overlay: boolean }): Promise<Blob> {
+  /** The whole view as it is, for the small pictures in the library. */
+  thumbnail(scale: number, type: string): Promise<Blob> {
     const { clientWidth: w, clientHeight: h } = this.host;
-    const scale = Math.min(options.scale, this.renderer.capabilities.maxTextureSize / Math.max(w, h));
-    const ratio = this.renderer.getPixelRatio();
-    this.renderer.setPixelRatio(scale);
-    this.renderer.setSize(w, h, false);
-    // No buttons in a picture, so the model goes in the middle.
-    this.camera.clearViewOffset();
-    this.prepareCamera();
-    this.renderer.shadowMap.needsUpdate = true;
-    this.renderer.render(this.scene, this.camera);
-
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(w * scale);
     canvas.height = Math.round(h * scale);
-    const ctx = canvas.getContext('2d')!;
-    if (!options.transparent) {
-      const gradient = ctx.createLinearGradient(0, 0, 0, canvas.height);
-      gradient.addColorStop(0, this.background.from);
-      gradient.addColorStop(1, this.background.to);
-      ctx.fillStyle = gradient;
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-    }
-    ctx.drawImage(this.canvas, 0, 0, canvas.width, canvas.height);
-    if (options.overlay) {
-      ctx.scale(scale, scale);
-      this.drawOverlay(ctx, w, h, false);
-    }
+    this.shoot({ x: 0, y: 0, w, h }, { x: 0, y: 0 }, scale, () => canvas.getContext('2d')!.drawImage(this.canvas, 0, 0, canvas.width, canvas.height));
+    return toFile(canvas, type);
+  }
+
+  /**
+   * The model the way it is positioned, cut to what there is to see plus a little room, with the
+   * longest side as many pixels as asked for.
+   */
+  async picture({ longest, transparent, overlay }: { longest: number; transparent: boolean; overlay: boolean }): Promise<Blob> {
+    const crop = this.subject(overlay);
+    // Square pictures have many more pixels than wide ones, and every one of them is smoothed several times over.
+    const scale = Math.min(
+      Math.min(longest, this.renderer.capabilities.maxTextureSize) / Math.max(crop.w, crop.h),
+      Math.sqrt((longest * longest * 0.8) / (crop.w * crop.h)),
+    );
+    const width = Math.round(crop.w * scale), height = Math.round(crop.h * scale);
+    const layer = document.createElement('canvas');
+    layer.width = width;
+    layer.height = height;
+    const ctx = layer.getContext('2d');
+    if (!ctx) throw new Error('This picture is too large for this device.');
+    this.shoot(crop, this.shift, scale, () => {
+      if (!transparent) {
+        const gradient = ctx.createLinearGradient(0, 0, 0, height);
+        gradient.addColorStop(0, this.background.from);
+        gradient.addColorStop(1, this.background.to);
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0, 0, width, height);
+      }
+      ctx.drawImage(this.canvas, 0, 0, width, height);
+      if (overlay) {
+        ctx.scale(scale, scale);
+        this.drawOverlay(ctx, crop.w, crop.h, false);
+      }
+    });
+    return finishPicture(width, height, 'image/png', (out) => out.drawImage(layer, 0, 0));
+  }
+
+  /** Draws one part of the view at another size, hands it over, and puts everything back. */
+  private shoot(part: { x: number; y: number; w: number; h: number }, shift: Point, scale: number, use: () => void) {
+    const { clientWidth: w, clientHeight: h } = this.host;
+    const ratio = this.renderer.getPixelRatio();
+    this.renderer.setPixelRatio(scale);
+    this.renderer.setSize(part.w, part.h, false);
+    this.camera.setViewOffset(w, h, shift.x + part.x, shift.y + part.y, part.w, part.h);
+    this.prepareCamera();
+    this.renderer.shadowMap.needsUpdate = true;
+    this.renderer.render(this.scene, this.camera);
+    use();
     this.renderer.setPixelRatio(ratio);
     this.renderer.setSize(w, h, false);
     this.centre();
     this.render();
-    return new Promise((resolve, reject) =>
-      canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('The image could not be created.'))), options.type, 0.9),
-    );
+  }
+
+  /** The part of the view that the model and its labels take up, with room around it where the view goes on. */
+  private subject(overlay: boolean) {
+    const { clientWidth: w, clientHeight: h } = this.host;
+    const box = { l: Infinity, t: Infinity, r: -Infinity, b: -Infinity };
+    const add = (l: number, t: number, r = l, b = t) => {
+      box.l = Math.min(box.l, l);
+      box.t = Math.min(box.t, t);
+      box.r = Math.max(box.r, r);
+      box.b = Math.max(box.b, b);
+    };
+    this.prepareCamera();
+    if (overlay) {
+      const canvas = document.createElement('canvas');
+      const seen = this.drawOverlay(canvas.getContext('2d')!, w, h, false);
+      if (seen && seen.r > seen.l) add(seen.l, seen.t, seen.r, seen.b);
+    }
+    // Every corner that a cut leaves over, and the points where it goes through the faces.
+    const { positions, root, camera } = this, cut = this.clip[0];
+    const m = new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).multiply(root.matrixWorld).elements;
+    const spot = (x: number, y: number, z: number) => {
+      const k = m[3] * x + m[7] * y + m[11] * z + m[15];
+      if (k <= 0) return;
+      add(((m[0] * x + m[4] * y + m[8] * z + m[12]) / k + 1) * 0.5 * w, (1 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / k) * 0.5 * h);
+    };
+    if (this.standIn) {
+      const { min, max } = this.standIn.bounds;
+      m.splice(0, 16, ...new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).elements);
+      for (let i = 0; i < 8; i++) spot(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z);
+    } else if (positions) {
+      const e = root.matrixWorld.elements;
+      const keep = (i: number) => {
+        if (!cut) return 1;
+        const x = positions[i], y = positions[i + 1], z = positions[i + 2], n = cut.normal;
+        return n.x * (e[0] * x + e[4] * y + e[8] * z + e[12]) + n.y * (e[1] * x + e[5] * y + e[9] * z + e[13]) + n.z * (e[2] * x + e[6] * y + e[10] * z + e[14]) + cut.constant;
+      };
+      for (let t = 0; t < positions.length; t += 9) {
+        for (let c = 0; c < 3; c++) {
+          const i = t + c * 3, a = keep(i);
+          if (a >= 0) spot(positions[i], positions[i + 1], positions[i + 2]);
+          if (!cut) continue;
+          const j = t + ((c + 1) % 3) * 3, b = keep(j);
+          if (a < 0 === b < 0) continue;
+          const k = a / (a - b);
+          spot(positions[i] + (positions[j] - positions[i]) * k, positions[i + 1] + (positions[j + 1] - positions[i + 1]) * k, positions[i + 2] + (positions[j + 2] - positions[i + 2]) * k);
+        }
+      }
+    }
+    return cropTo(box, w, h);
+  }
+
+  // --- For other renderers ------------------------------------------------------------
+
+  /** The shape itself, once `searchable` has settled. Everything is shared, so nothing may be changed. */
+  solid() {
+    const { positions, topology, bvh, placement } = this;
+    if (!positions || !topology || !bvh) return null;
+    let volume = 0;
+    for (let i = 0; i < positions.length; i += 9) {
+      const bx = positions[i + 3], by = positions[i + 4], bz = positions[i + 5];
+      const cx = positions[i + 6], cy = positions[i + 7], cz = positions[i + 8];
+      volume += positions[i] * (by * cz - bz * cy) - positions[i + 1] * (bx * cz - bz * cx) + positions[i + 2] * (bx * cy - by * cx);
+    }
+    return { positions, normals: topology.normals, bvh, inverted: volume < 0, orientation: placement.orientation, mm: this.mm };
+  }
+
+  /** From where the model is being looked at, as a turn of the model in front of a camera that faces +y. */
+  facing() {
+    const d = this.direction, usual = new Vector3(...VIEW_DIRECTIONS.iso).normalize();
+    return {
+      yaw: -90 - (Math.atan2(d.y, d.x) * 180) / Math.PI,
+      pitch: (Math.asin(Math.min(1, Math.max(-1, d.z))) * 180) / Math.PI,
+      usual: d.distanceTo(usual) < 0.01,
+    };
   }
 
   // --- Estimating ------------------------------------------------------------------
@@ -863,6 +1126,7 @@ export class Viewer {
     const at = (v: Vector3) => tuple(v.clone().sub(this.root.position).divideScalar(this.mm));
     this.worker.postMessage({
       type: 'sample',
+      job: this.job,
       key,
       axes: { x: axis(1, 0, 0), y: axis(0, 1, 0), z: axis(0, 0, 1) },
       bounds: { min: at(this.bounds.min), max: at(this.bounds.max) },

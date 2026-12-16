@@ -2,12 +2,13 @@ import { Download, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { MM_PER, type Measurement, type SharedModel } from '../../shared/types.ts';
 import { api, ApiError } from '../api.ts';
+import { fetchMesh } from '../meshes.ts';
 import { amount, size } from '../viewer/format.ts';
 import { TOOLS, type Tool } from '../viewer/measure.ts';
-import { Viewer } from '../viewer/Viewer.ts';
+import { borrowViewer, returnViewer } from '../viewer/pool.ts';
+import type { Viewer } from '../viewer/Viewer.ts';
 import { Credit } from './Credit.tsx';
-import { useWide } from './ModelPage.tsx';
-import { coverStage, MeasureTools, StageHint, TOUCH, ViewButtons } from './stage.tsx';
+import { coverStage, MeasureTools, StageHint, StageNote, TOUCH, useWide, ViewButtons } from './stage.tsx';
 
 /** What someone sees who was sent a link. Nothing done here is saved. */
 export function SharedPage({ token }: { token: string }) {
@@ -44,16 +45,16 @@ function SharedStage({ token, shared: { model, look, displayUnit } }: { token: s
   const [loading, setLoading] = useState<number | null>(0);
   const [problem, setProblem] = useState('');
   const [ready, setReady] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const host = useRef<HTMLDivElement>(null);
   const viewer = useRef<Viewer | null>(null);
   const file = api.sharedFileUrl(token);
 
   useEffect(() => {
     document.title = `${model.name} - Meshelf`;
-    let gone = false;
     let v: Viewer;
     try {
-      v = new Viewer(host.current!, {
+      v = borrowViewer(host.current!, {
         onDraft: setDraft,
         onMeasure: (measurement) => setMine((all) => [...all, measurement]),
         onMiss: () => TOUCH.matches && navigator.vibrate?.([10, 40, 10]),
@@ -67,9 +68,20 @@ function SharedStage({ token, shared: { model, look, displayUnit } }: { token: s
     v.setLook(look, displayUnit, 0.2);
     v.setPlacement(model);
     coverStage(v, host.current!.parentElement!, wide);
-    api
-      .download(file, model.size, (share) => !gone && setLoading(share))
-      .then((buffer) => (gone ? null : v.load(buffer)))
+    return () => {
+      viewer.current = null;
+      returnViewer(v);
+    };
+  }, [token]);
+
+  useEffect(() => {
+    const v = viewer.current;
+    if (!v) return;
+    let gone = false;
+    setProblem('');
+    setLoading(0);
+    fetchMesh(api.sharedMesh(token, model.sha256), (share) => !gone && setLoading(share))
+      .then((mesh) => (gone ? null : v.load(mesh, { scale: model.scale })))
       .then(async (loaded) => {
         if (!loaded || gone) return;
         setLoading(null);
@@ -83,10 +95,8 @@ function SharedStage({ token, shared: { model, look, displayUnit } }: { token: s
       });
     return () => {
       gone = true;
-      viewer.current = null;
-      v.dispose();
     };
-  }, [token]);
+  }, [token, attempt]);
 
   useEffect(() => coverStage(viewer.current, host.current!.parentElement!, wide), [wide]);
   useEffect(() => viewer.current?.setTool(tool), [tool]);
@@ -119,23 +129,13 @@ function SharedStage({ token, shared: { model, look, displayUnit } }: { token: s
             <Trash2 /> <span className="roomy">Clear measurements</span>
           </button>
         )}
-        <a className="button main" aria-label="Download the STL file" href={file} download={model.fileName}>
+        <a className="button main" aria-label="Download the STL file" href={file} download>
           <Download /> <span>Download</span>
         </a>
       </header>
       <div className="stage" data-busy={loading !== null || undefined}>
         <div className="stage-view" ref={host} role="img" aria-label={`3D view of ${model.name}`} />
-        {loading !== null && (
-          <div className="stage-note" role="status">
-            {loading < 1 ? `Loading ${Math.round(loading * 100)}%` : 'Preparing the model'}
-          </div>
-        )}
-        {problem && (
-          <div className="stage-note" role="alert">
-            <strong>The model could not be shown</strong>
-            {problem}
-          </div>
-        )}
+        <StageNote loading={loading} problem={problem} onRetry={viewer.current ? () => setAttempt((n) => n + 1) : undefined} />
         <StageHint tool={tool} draft={draft} units={model.units} displayUnit={displayUnit} onStop={() => setTool(null)} />
         <MeasureTools tool={tool} ready={ready} onTool={(next) => setTool((now) => (now === next ? null : next))} />
         <ViewButtons viewer={viewer} />

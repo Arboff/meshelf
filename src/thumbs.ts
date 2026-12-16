@@ -1,7 +1,8 @@
 import type { LookSettings, Model } from '../shared/types.ts';
 import { api } from './api.ts';
+import { fetchMesh } from './meshes.ts';
 import { getState, putModel } from './state.ts';
-import { Viewer } from './viewer/Viewer.ts';
+import { part } from './update.ts';
 
 const LOOK: LookSettings = {
   background: 'studio',
@@ -30,26 +31,28 @@ async function run() {
   host.style.cssText = 'position:fixed;left:-2000px;top:0;width:560px;height:420px;visibility:hidden';
   document.body.append(host);
   try {
+    const { borrowViewer, returnViewer } = await part(() => import('./viewer/pool.ts'));
     while (queue.size) {
       const [id, file] = queue.entries().next().value!;
       queue.delete(id);
       const model = getState().models?.find((m) => m.id === id);
       if (!model) continue;
-      // A fresh viewer each time gives its graphics memory back, which phones need.
-      let viewer: Viewer | null = null;
+      let viewer: ReturnType<typeof borrowViewer> | null = null;
       try {
-        viewer = new Viewer(host);
+        // The file is fetched first, so the viewer is free again as soon as possible.
+        const mesh = file ? { buffer: await file.arrayBuffer(), packed: false } : await fetchMesh(api.mesh(model));
+        viewer = borrowViewer(host);
         viewer.setLook(LOOK, 'mm', 0.2);
         viewer.setPlacement(model);
-        await viewer.load(file ? await file.arrayBuffer() : await api.download(api.fileUrl(id), model.size), false);
-        const image = await viewer.snapshot({ scale: 1.25, transparent: true, type: 'image/webp', overlay: false });
+        await viewer.load(mesh, { scale: model.scale, withSearch: false });
+        const image = await viewer.thumbnail(1.25, 'image/webp');
         const { thumb } = await api.saveThumb(id, image);
         const now = getState().models?.find((m) => m.id === id);
         if (now) putModel({ ...now, thumb });
       } catch (error) {
         console.warn(`No preview for ${model.name}:`, error);
       } finally {
-        viewer?.dispose();
+        if (viewer) returnViewer(viewer);
       }
     }
   } finally {

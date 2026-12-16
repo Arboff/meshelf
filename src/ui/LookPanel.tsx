@@ -1,10 +1,10 @@
 import { ImageDown } from 'lucide-react';
 import { useState } from 'react';
 import type { LookSettings, Model } from '../../shared/types.ts';
-import { changeSettings, patchModel, useApp } from '../state.ts';
-import { BACKGROUNDS, COLORS, DISPLAYS, FINISHES, LIGHTS } from '../viewer/look.ts';
+import { changeSettings, useApp } from '../state.ts';
+import { BACKGROUNDS, DISPLAYS, FINISHES, LIGHTS } from '../viewer/look.ts';
 import type { Section } from '../viewer/Viewer.ts';
-import { Choices, Switch } from './controls.tsx';
+import { Choices, ModelColor, Switch } from './controls.tsx';
 
 const AXES = [
   { id: 'none', label: 'No cut' },
@@ -25,7 +25,6 @@ export function LookPanel({ model, section, onSection, onSaveImage, ready }: {
   const [overlay, setOverlay] = useState(true);
   const [busy, setBusy] = useState(false);
   const change = (patch: Partial<LookSettings>) => changeSettings((s) => ({ ...s, look: { ...s.look, ...patch } }));
-  const custom = !COLORS.includes(model.color.toLowerCase());
 
   return (
     <>
@@ -59,25 +58,7 @@ export function LookPanel({ model, section, onSection, onSaveImage, ready }: {
         </div>
       )}
 
-      <fieldset className="swatches">
-        <legend>Model colour</legend>
-        <div>
-          {COLORS.map((color) => (
-            <label key={color} style={{ background: color }}>
-              <input
-                type="radio"
-                name="model-color"
-                aria-label={color}
-                checked={model.color.toLowerCase() === color}
-                onChange={() => void patchModel(model.id, { color })}
-              />
-            </label>
-          ))}
-          <label className={custom ? 'custom on' : 'custom'} style={custom ? { background: model.color } : undefined} title="Pick any colour">
-            <input type="color" aria-label="Any colour" value={model.color} onChange={(event) => void patchModel(model.id, { color: event.target.value })} />
-          </label>
-        </div>
-      </fieldset>
+      <ModelColor model={model} />
 
       <Choices label="Surface" value={look.finish} options={FINISHES} onChange={(finish) => change({ finish })} />
 

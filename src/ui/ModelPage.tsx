@@ -1,41 +1,39 @@
-import { ArrowLeft, Download, Info, Link2, LockKeyhole, Palette, Printer, Ruler, type LucideIcon } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Measurement, Model } from '../../shared/types.ts';
+import { ArrowLeft, Aperture, Download, Info, Link2, LockKeyhole, Palette, Printer, Ruler, type LucideIcon } from 'lucide-react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { isOriginal } from '../../shared/scale.ts';
+import type { Measurement, Model, Vec3 } from '../../shared/types.ts';
 import { api } from '../api.ts';
 import { folderUrl, lastFolder } from '../folders.ts';
+import { fetchMesh } from '../meshes.ts';
+import { download } from '../picture.ts';
 import { go, link } from '../router.ts';
 import { complain, getState, patchModel, toast, useApp } from '../state.ts';
 import { queueThumb } from '../thumbs.ts';
+import { part } from '../update.ts';
 import { TOOLS, type Tool } from '../viewer/measure.ts';
 import type { Samples } from '../viewer/mesh-core.ts';
-import { Viewer, type Section } from '../viewer/Viewer.ts';
+import { borrowViewer, returnViewer } from '../viewer/pool.ts';
+import type { Section, Viewer } from '../viewer/Viewer.ts';
 import { DetailsPanel } from './DetailsPanel.tsx';
 import { LookPanel } from './LookPanel.tsx';
 import { MeasurePanel } from './MeasurePanel.tsx';
 import { PrintPanel } from './PrintPanel.tsx';
+import type { Printing } from './PrintShow.tsx';
 import { ShareDialog } from './ShareDialog.tsx';
-import { coverStage, MeasureTools, StageHint, TOUCH, ViewButtons } from './stage.tsx';
+import { coverStage, MeasureTools, StageHint, StageNote, TOUCH, useWide, ViewButtons, WIDE } from './stage.tsx';
 import { UnlockDialog } from './UnlockDialog.tsx';
 
-type Panel = 'print' | 'measure' | 'look' | 'details';
+const RenderRoom = lazy(() => part(() => import('./RenderRoom.tsx')));
+const PrintShow = lazy(() => part(() => import('./PrintShow.tsx')));
+
+type Panel = 'print' | 'measure' | 'look' | 'render' | 'details';
 const PANELS: { id: Panel; label: string; icon: LucideIcon }[] = [
   { id: 'print', label: 'Print', icon: Printer },
   { id: 'measure', label: 'Measure', icon: Ruler },
   { id: 'look', label: 'Look', icon: Palette },
+  { id: 'render', label: 'Render', icon: Aperture },
   { id: 'details', label: 'Details', icon: Info },
 ];
-
-const WIDE = matchMedia('(min-width: 900px)');
-
-export function useWide() {
-  const [wide, setWide] = useState(WIDE.matches);
-  useEffect(() => {
-    const change = () => setWide(WIDE.matches);
-    WIDE.addEventListener('change', change);
-    return () => WIDE.removeEventListener('change', change);
-  }, []);
-  return wide;
-}
 
 export function ModelPage({ id }: { id: string }) {
   const model = useApp((s) => s.models?.find((m) => m.id === id));
@@ -69,6 +67,11 @@ function Workbench({ model }: { model: Model }) {
   const settings = useApp((s) => s.settings);
   const wide = useWide();
   const [panel, setPanel] = useState<Panel | null>(WIDE.matches ? 'print' : null);
+  /** The picture stays when its panel is folded away on a phone, to see it larger. */
+  const [rendering, setRendering] = useState(false);
+  /** Whether the print is being simulated, and how long it takes once that is known. */
+  const [simulating, setSimulating] = useState(false);
+  const [printing, setPrinting] = useState<Printing | null>(null);
   const [tool, setTool] = useState<Tool | null>(null);
   const [draft, setDraft] = useState<{ step: number; preview: Measurement | null }>({ step: 0, preview: null });
   const [selected, setSelected] = useState<string | null>(null);
@@ -77,6 +80,10 @@ function Workbench({ model }: { model: Model }) {
   const [problem, setProblem] = useState('');
   const [sharing, setSharing] = useState(false);
   const [ready, setReady] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  /** A size that is being tried out, and the one the model on screen was loaded at. */
+  const [trying, setTrying] = useState<Vec3 | null>(null);
+  const [loadedAt, setLoadedAt] = useState<Vec3 | null>(null);
   const [openEdges, setOpenEdges] = useState(0);
   const [samples, setSamples] = useState<Samples | null>(null);
   const host = useRef<HTMLDivElement>(null);
@@ -89,12 +96,11 @@ function Workbench({ model }: { model: Model }) {
     document.title = `${model.name} - Meshelf`;
   }, [model.name]);
 
-  // The viewer lives as long as the page; everything after this only updates it.
+  // The viewer stays for as long as the page does; everything after this only updates it.
   useEffect(() => {
-    let gone = false;
     let v: Viewer;
     try {
-      v = new Viewer(host.current!, {
+      v = borrowViewer(host.current!, {
         onDraft: setDraft,
         onMeasure: (measurement) => {
           const now = getState().models?.find((m) => m.id === id);
@@ -117,12 +123,28 @@ function Workbench({ model }: { model: Model }) {
     v.setLook(s.look, s.displayUnit, (model.print ?? s.print).filament.layerHeight);
     v.setPlacement(model);
     v.setMeasurements(model.measurements, null);
-    api
-      .download(api.fileUrl(id), model.size, (share) => !gone && setLoading(share))
-      .then((buffer) => (gone ? null : v.load(buffer)))
+    return () => {
+      viewer.current = null;
+      returnViewer(v);
+    };
+  }, [id]);
+
+  const scale = model.scale.join();
+  const shown = useRef(false);
+  useEffect(() => {
+    const v = viewer.current;
+    if (!v) return;
+    let gone = false;
+    setReady(false);
+    setProblem('');
+    if (!shown.current) setLoading(0);
+    fetchMesh(api.mesh(model), (share) => !gone && !shown.current && setLoading(share))
+      .then((mesh) => (gone ? null : v.load(mesh, { scale: model.scale, keepView: shown.current })))
       .then(async (loaded) => {
         if (!loaded || gone) return;
+        shown.current = true;
         setLoading(null);
+        setLoadedAt(model.scale);
         setOpenEdges(loaded.openEdges);
         await loaded.searchable;
         if (!gone) setReady(true);
@@ -134,15 +156,20 @@ function Workbench({ model }: { model: Model }) {
       });
     return () => {
       gone = true;
-      viewer.current = null;
-      v.dispose();
     };
-  }, [id]);
+  }, [id, scale, attempt]);
 
   const placement = model.orientation.join();
   const measuring = panel === 'measure';
-  useEffect(() => coverStage(viewer.current, host.current!.parentElement!, wide), [wide, measuring]);
-  useEffect(() => viewer.current?.setPlacement(model), [placement, model.units, model.color]);
+  useEffect(() => coverStage(viewer.current, host.current!.parentElement!, wide), [wide, measuring, simulating]);
+  const wanted = (trying ?? model.scale).join();
+  useEffect(() => {
+    const target = trying ?? model.scale;
+    const same = !loadedAt || target.every((s, k) => s === loadedAt[k]);
+    viewer.current?.setPlacement({ ...model, stretch: same ? undefined : (target.map((s, k) => s / loadedAt[k]) as Vec3) });
+  }, [placement, model.units, model.color, wanted, loadedAt]);
+  // Points picked while a size is only being tried would belong to neither.
+  const usable = ready && !trying && !simulating;
   useEffect(
     () => viewer.current?.setLook(settings.look, settings.displayUnit, print.filament.layerHeight),
     [settings.look, settings.displayUnit, print.filament.layerHeight],
@@ -159,11 +186,12 @@ function Workbench({ model }: { model: Model }) {
     return () => {
       stale = true;
     };
-  }, [ready, placement, model.units]);
+  }, [ready, placement, model.units, scale]);
 
   // The picture in the library follows the colour and position, once you are done changing them.
-  const pictured = useRef(`${placement}|${model.color}`);
-  const current = `${placement}|${model.color}`;
+  const proportions = model.scale.map((s) => (s / model.scale[0]).toFixed(4)).join();
+  const current = `${placement}|${model.color}|${proportions}`;
+  const pictured = useRef(current);
   const latest = useRef(current);
   latest.current = current;
   useEffect(
@@ -175,6 +203,10 @@ function Workbench({ model }: { model: Model }) {
 
   const choosePanel = (next: Panel) => {
     const value = !wide && panel === next ? null : next;
+    if (value !== 'details') setTrying(null);
+    if (value) setRendering(value === 'render');
+    if (value === 'render') setTool(null);
+    if (value && value !== 'print' && value !== 'look') setSimulating(false);
     setPanel(value);
     if (value !== 'measure' && !wide) setTool(null);
   };
@@ -203,8 +235,9 @@ function Workbench({ model }: { model: Model }) {
       const target = event.target as HTMLElement;
       if (target.closest('input:not([type=radio]):not([type=checkbox]):not([type=range]), textarea, select, dialog')) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (rendering || (simulating && event.key !== 'f')) return;
       const shortcut = TOOLS.find((t) => t.key.toLowerCase() === event.key.toLowerCase());
-      if (shortcut && ready) {
+      if (shortcut && usable) {
         chooseTool(shortcut.id);
         if (wide) setPanel('measure');
       } else if (event.key === 'Escape') {
@@ -223,13 +256,7 @@ function Workbench({ model }: { model: Model }) {
 
   const saveImage = async (transparent: boolean, overlay: boolean) => {
     try {
-      const longest = Math.max(host.current!.clientWidth, host.current!.clientHeight);
-      const image = await viewer.current!.snapshot({ scale: 3840 / longest, transparent, overlay, type: 'image/png' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(image);
-      a.download = `${model.name.replace(/[\\/:*?"<>|]/g, '-')}.png`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+      download(await viewer.current!.picture({ longest: TOUCH.matches ? 2560 : 3840, transparent, overlay }), model.name);
     } catch (error) {
       complain(error);
     }
@@ -259,40 +286,46 @@ function Workbench({ model }: { model: Model }) {
         >
           <Link2 />
         </button>
-        <a className="icon-button" aria-label="Download the STL file" href={api.fileUrl(id)} download={model.fileName}>
+        <a className="icon-button" aria-label="Download the STL file" title="Download the STL file" href={isOriginal(model.scale) ? api.fileUrl(id) : api.resizedUrl(id)} download>
           <Download />
         </a>
       </header>
 
       <div className="stage" data-busy={loading !== null || undefined}>
         <div className="stage-view" ref={host} role="img" aria-label={`3D view of ${model.name}`} />
-        {loading !== null && (
-          <div className="stage-note" role="status">
-            {loading < 1 ? `Loading ${Math.round(loading * 100)}%` : 'Preparing the model'}
-          </div>
-        )}
-        {problem && (
-          <div className="stage-note" role="alert">
-            <strong>The model could not be shown</strong>
-            {problem}
-            <a className="button" href={api.fileUrl(id)} download={model.fileName}>
-              Download the STL instead
-            </a>
-          </div>
-        )}
+        <StageNote
+          loading={loading}
+          problem={problem}
+          picture={model.thumb ? api.thumbUrl(model) : undefined}
+          file={api.fileUrl(id)}
+          onRetry={viewer.current ? () => setAttempt((n) => n + 1) : undefined}
+        />
 
         <StageHint tool={tool} draft={draft} units={model.units} displayUnit={settings.displayUnit} onStop={() => setTool(null)} />
-        {(wide || panel === 'measure') && (
+        {(wide || panel === 'measure') && !simulating && (
           <MeasureTools
             tool={tool}
-            ready={ready}
+            ready={usable}
             onTool={(next) => {
               chooseTool(next);
               if (wide && tool !== next) setPanel('measure');
             }}
           />
         )}
-        <ViewButtons viewer={viewer} />
+        {!simulating && <ViewButtons viewer={viewer} />}
+        {simulating && (
+          <Suspense fallback={null}>
+            <PrintShow
+              model={model}
+              print={print}
+              viewer={viewer}
+              ready={ready}
+              loadedAt={loadedAt?.join() ?? ''}
+              onPlan={setPrinting}
+              onClose={() => setSimulating(false)}
+            />
+          </Suspense>
+        )}
       </div>
 
       <nav className="panel-tabs" aria-label="Panels">
@@ -304,9 +337,31 @@ function Workbench({ model }: { model: Model }) {
         ))}
       </nav>
 
-      {panel && (
+      {rendering && (
+        <Suspense fallback={panel === 'render' && <section className="panel" aria-label="Render" />}>
+          <RenderRoom model={model} viewer={viewer} ready={ready} loadedAt={loadedAt?.join() ?? ''} problem={problem} panel={panel === 'render'} />
+        </Suspense>
+      )}
+      {panel && panel !== 'render' && (
         <section className="panel" aria-label={PANELS.find((p) => p.id === panel)!.label}>
-          {panel === 'print' && <PrintPanel model={model} print={print} samples={samples} openEdges={openEdges} failed={problem !== ''} />}
+          {panel === 'print' && (
+            <PrintPanel
+              model={model}
+              print={print}
+              samples={samples}
+              openEdges={openEdges}
+              failed={problem !== ''}
+              ready={ready}
+              simulating={simulating}
+              printing={printing}
+              onSimulate={(on) => {
+                setSimulating(on);
+                setTool(null);
+                // On a phone the print gets the whole screen.
+                if (on && !wide) setPanel(null);
+              }}
+            />
+          )}
           {panel === 'measure' && (
             <MeasurePanel
               model={model}
@@ -330,7 +385,15 @@ function Workbench({ model }: { model: Model }) {
               samples={samples}
               laying={tool === 'lay'}
               ready={ready}
-              onLay={() => chooseTool('lay')}
+              trying={trying}
+              onTry={(scale) => {
+                setTrying(scale);
+                setTool(null);
+              }}
+              onLay={() => {
+                setTrying(null);
+                chooseTool('lay');
+              }}
               onTrashed={() => go(back)}
             />
           )}

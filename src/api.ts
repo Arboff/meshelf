@@ -1,4 +1,5 @@
 import type { Folder, Model, ModelPatch, Session, Settings, SharedModel, Unit } from '../shared/types.ts';
+import { seeVersion } from './update.ts';
 
 export class ApiError extends Error {
   status: number;
@@ -16,19 +17,25 @@ export const whenSignedOut = (callback: () => void) => {
 };
 
 const OFFLINE = 'The server cannot be reached. Check that it is running and try again.';
+const BROKEN = 'The connection broke off while the model was loading.';
+/** Pauses before asking again; together long enough for the server to restart. */
+const RETRIES = [300, 1000, 2500, 5000];
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function request(method: string, url: string, body?: unknown): Promise<Response> {
+async function request(method: string, url: string, body?: unknown, cache?: RequestCache): Promise<Response> {
   let response: Response;
   const raw = body instanceof Blob;
   try {
     response = await fetch(url, {
       method,
+      cache,
       headers: body === undefined ? {} : { 'Content-Type': raw ? 'application/octet-stream' : 'application/json' },
       body: body === undefined ? undefined : raw ? await body.arrayBuffer() : JSON.stringify(body),
     });
   } catch {
     throw new ApiError(0, OFFLINE);
   }
+  seeVersion(response.headers.get('X-Meshelf-Version'));
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     if (response.status === 401 && url !== '/api/login' && url !== '/api/private/unlock') onSignedOut();
@@ -39,6 +46,35 @@ async function request(method: string, url: string, body?: unknown): Promise<Res
 const json = async <T>(method: string, url: string, body?: unknown) => (await request(method, url, body)).json() as Promise<T>;
 const model = (id: string) => `/api/models/${id}`;
 const shared = (token: string) => `/api/shared/${token}`;
+
+/** Reads a whole file, or null if the server has none to give. */
+async function receive(url: string, fresh: boolean, onProgress: (share: number) => void): Promise<ArrayBuffer | null> {
+  const response = await request('GET', url, undefined, fresh ? 'reload' : undefined);
+  if (response.status === 204) return null;
+  // Compressed files arrive unpacked, so their announced length is not the one to count to.
+  const size = Number(response.headers.get('X-Full-Size') ?? response.headers.get('Content-Length'));
+  let out = new Uint8Array(size || 1 << 20);
+  let at = 0;
+  try {
+    const reader = response.body!.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (at + value.length > out.length) {
+        const larger = new Uint8Array(Math.max(out.length * 2, at + value.length));
+        larger.set(out);
+        out = larger;
+      }
+      out.set(value, at);
+      at += value.length;
+      if (size) onProgress(Math.min(1, at / size));
+    }
+  } catch {
+    throw new ApiError(0, BROKEN);
+  }
+  if (size && at !== size) throw new ApiError(0, BROKEN);
+  return at === out.length ? out.buffer : out.slice(0, at).buffer;
+}
 
 export const api = {
   session: (active: boolean) => json<Session>('GET', `/api/session${active ? '?active=1' : ''}`),
@@ -66,25 +102,24 @@ export const api = {
   removeFolder: async (id: string) => void (await request('DELETE', `/api/folders/${id}`)),
 
   fileUrl: (id: string) => `${model(id)}/file`,
+  resizedUrl: (id: string) => `${model(id)}/file?size=saved`,
   sharedFileUrl: (token: string) => `${shared(token)}/file`,
+  mesh: (m: Pick<Model, 'id' | 'sha256'>) => ({ mesh: `${model(m.id)}/mesh?v=${m.sha256.slice(0, 16)}`, file: `${model(m.id)}/file` }),
+  sharedMesh: (token: string, sha256: string) => ({ mesh: `${shared(token)}/mesh?v=${sha256.slice(0, 16)}`, file: `${shared(token)}/file` }),
   sourceUrl: (id: string, name: string) => `${model(id)}/source/${encodeURIComponent(name)}`,
   thumbUrl: (m: Model) => `${model(m.id)}/thumb?v=${m.thumb}`,
 
-  async download(url: string, size: number, onProgress?: (share: number) => void): Promise<ArrayBuffer> {
-    const response = await request('GET', url);
-    if (!response.body || !onProgress) return response.arrayBuffer();
-    const out = new Uint8Array(size);
-    const reader = response.body.getReader();
-    let at = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      out.set(value, at);
-      at += value.length;
-      onProgress(at / size);
+  /** Keeps trying for a few seconds when the connection drops, the server restarts or a saved copy is damaged. */
+  async download(url: string, onProgress: (share: number) => void): Promise<ArrayBuffer | null> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await receive(url, attempt > 0, onProgress);
+      } catch (error) {
+        const final = error instanceof ApiError && error.status >= 400 && error.status < 500;
+        if (final || attempt === RETRIES.length) throw error;
+        await pause(RETRIES[attempt]);
+      }
     }
-    if (at !== size) throw new ApiError(0, 'The download stopped early. Try again.');
-    return out.buffer;
   },
 
   uploadModel(

@@ -1,7 +1,8 @@
 import { Download, Paperclip, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { Quaternion, Vector3 } from 'three';
-import { MM_PER, UNITS, type Model, type Unit } from '../../shared/types.ts';
+import { isOriginal } from '../../shared/scale.ts';
+import { MM_PER, UNITS, type Model, type Unit, type Vec3 } from '../../shared/types.ts';
 import { api } from '../api.ts';
 import { complain, patchModel, putModel, trashModel, useApp } from '../state.ts';
 import { solidVolume } from '../viewer/estimate.ts';
@@ -9,17 +10,20 @@ import { amount, bytes, size } from '../viewer/format.ts';
 import type { Samples } from '../viewer/mesh-core.ts';
 import { SavedText, Switch, TagEditor } from './controls.tsx';
 import { FolderSelect } from './folders.tsx';
+import { SizeField } from './SizeField.tsx';
 import { UnlockDialog } from './UnlockDialog.tsx';
 import { UNIT_NAMES } from './UploadDialog.tsx';
 
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
-export function DetailsPanel({ model, openEdges, samples, laying, ready, onLay, onTrashed }: {
+export function DetailsPanel({ model, openEdges, samples, laying, ready, trying, onTry, onLay, onTrashed }: {
   model: Model;
   openEdges: number;
   samples: Samples | null;
   laying: boolean;
   ready: boolean;
+  trying: Vec3 | null;
+  onTry: (scale: Vec3 | null) => void;
   onLay: () => void;
   onTrashed: () => void;
 }) {
@@ -57,6 +61,7 @@ export function DetailsPanel({ model, openEdges, samples, laying, ready, onLay, 
   return (
     <>
       <SavedText label="Name" required value={model.name} onSave={(name) => save({ name })} />
+      <SizeField model={model} unit={unit} trying={trying} ready={ready} onTry={onTry} />
       <FolderSelect value={model.folder} onChange={(folder) => save({ folder })} />
       <TagEditor tags={model.tags} known={[...new Set(models.flatMap((m) => m.tags))].sort()} onChange={(tags) => save({ tags })} />
       <SavedText label="Notes" multiline value={model.notes} placeholder="Screws, tolerances, what it fits" onSave={(notes) => save({ notes })} />
@@ -173,8 +178,13 @@ export function DetailsPanel({ model, openEdges, samples, laying, ready, onLay, 
       </dl>
 
       <div className="row-actions">
+        {!isOriginal(model.scale) && (
+          <a className="button" href={api.resizedUrl(model.id)} download>
+            <Download /> Download resized
+          </a>
+        )}
         <a className="button" href={api.fileUrl(model.id)} download={model.fileName}>
-          <Download /> Download STL
+          <Download /> {isOriginal(model.scale) ? 'Download STL' : 'Original file'}
         </a>
         <button type="button" className="button danger" onClick={() => void trashModel(model).then(onTrashed)}>
           <Trash2 /> Move to trash

@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Great place to store and view your 3D models for homelab / self-hosting.</b><br>
-  Upload STL files, look at them in 3D, measure them, and see how much filament or resin a print will take.
+  Upload STL files, look at them in 3D, measure and resize them, render them in real surroundings, and watch how they print.
 </p>
 
 <p align="center">
@@ -22,6 +22,7 @@
   <a href="#open-it">Open it</a> ·
   <a href="#share-a-model-with-a-link">Share links</a> ·
   <a href="#settings-env">Settings</a> ·
+  <a href="#system-requirements">Requirements</a> ·
   <a href="#support-the-project">Support</a>
 </p>
 
@@ -45,13 +46,24 @@ Open **http://localhost:3865** and sign in.
 - **One small container.** No database to set up. Every model is a plain folder with your original STL, byte for byte.
 - **A real 3D viewer.** Light, white, dark and cutting-mat backgrounds, matte to metal finishes, clear resin, wireframe, see-through, overhangs, and cutting a model open.
 - **Measuring that snaps.** Distance, wall thickness, angle and diameter, with snapping to corners, edges and holes. Measurements are saved with the model.
+- **Realistic renders.** Your model on a desk, a shelf, a garden table or in a forest, with real light and shadows. Ready to post.
+- **Print simulation.** Watch it print layer by layer, in filament or resin, and see how long it takes.
 - **Filament and resin estimates.** Grams, metres, millilitres and cost, worked out from walls, infill and supports, before you open a slicer.
+- **Resizing.** By percentage or by typing millimetres, with or without locked proportions. The new size is saved, and the original file stays.
 - **Private models.** A second password hides the models you don't want everyone to see.
 - **Share with a link.** Send one model to a friend or a client. They view it in 3D, measure it and download it without a password, and see nothing else.
 - **Tidy.** Folders inside folders, tags, notes, search, a trash you can undo, and a ZIP backup of everything.
 - **Keeps the source.** Attach the AutoCAD DWG, or any other file, next to its STL.
 - **Good on a phone.** Measure by touch, with a magnifier under your finger.
 - **Runs on Intel, AMD and ARM**, including Apple Silicon Macs and a 64-bit Raspberry Pi.
+
+### Render your model like a product photo
+
+![STL models rendered on a desk, on a shelf, on a garden table and in a forest](docs/renders.jpg)
+
+### Simulate the print, in filament and in resin
+
+![Simulation of a gear printed in filament and a knot printed in resin](docs/simulation.jpg)
 
 ### Measure STL files in the browser
 
@@ -71,7 +83,40 @@ Open **http://localhost:3865** and sign in.
 
 ### Made for phones too
 
-![Meshelf on a phone: library, measuring and print estimate](docs/phone.jpg)
+![Meshelf on a phone: library, print simulation and a realistic render](docs/phone.jpg)
+
+## System requirements
+
+Meshelf has two sides: a small server that keeps your files, and your browser, which does the 3D work.
+
+### The server
+
+| | Minimum | Recommended |
+| --- | --- | --- |
+| Processor | 1 core, 64-bit Intel, AMD or ARM | 2 cores |
+| Free memory | 256 MB | 1 GB |
+| Disk | 200 MB for the app, plus your models | An SSD, with room for your models and a backup |
+| Software | Docker with Compose | The same |
+
+It uses about 40 MB of memory when nothing is happening. Memory only matters for how large a model it can prepare for fast loading:
+
+| Free memory | Largest STL prepared for fast loading |
+| --- | --- |
+| 256 MB | 50 MB, about 1 million triangles |
+| 1 GB | 200 MB, about 4 million triangles |
+| 2 GB | 500 MB, about 10 million triangles |
+
+Larger models still work. The browser then loads the original file, which takes longer on a slow connection.
+
+### The computer or phone you view it on
+
+| | Minimum | Recommended |
+| --- | --- | --- |
+| Browser | Chrome, Edge, Firefox or Safari from 2024 or newer | The latest version |
+| Graphics | Any with WebGL 2, which includes graphics built into the processor | A separate graphics card, for renders |
+| Memory | 4 GB | 8 GB, or 16 GB for models over 100 MB |
+
+Viewing, measuring and the print simulation need little: they even work without a graphics card, only less smoothly. **Renders are the demanding part:** a 1920 pixel picture takes 7 to 18 seconds on an RTX 5070 Ti, and can take many minutes on weak graphics. Meshelf shows the expected time before you save, and smaller sizes are faster.
 
 ## Install on Coolify
 
@@ -276,6 +321,24 @@ TRUST_PROXY=1
 
 With a VPN such as Tailscale, links work for the people on that VPN.
 
+## Render a picture
+
+Open a model and choose **Render**. Pick a place, the light and what the model is made of, then drag the picture to turn the model and scroll or pinch to move closer. **Save picture** gives you a finished image of up to 3840 pixels.
+
+The quick pictures under **Look** > **Save picture** are cropped to your model too, from the angle you have on screen.
+
+Saved pictures have a narrow strip at the bottom that says they were generated by Meshelf.
+
+## Simulate a print
+
+Under **Print**, press **Simulate the print**. You can pause, jump to any layer, change the speed and colour the walls, infill and supports. Change a setting, such as the infill or layer height, and the simulation follows.
+
+The printing time includes speeding up, slowing down for corners and cooling small layers. For the best match, enter your printer's speed and acceleration, or your resin's exposure times, and choose **Use for all models**. It is a preview, not a file for your printer: you still need a slicer to print.
+
+## Change the size
+
+Under **Details**, type a new width, depth or height, or a percentage. With the lock on, the other sides follow. Measurements, estimates and downloads use the new size, and you can go back to the original at any time.
+
 ## Private models
 
 Turn on **Private** for a model and it disappears from the library, search and tags until someone enters the second password. Private models lock again after an hour without use.
@@ -310,7 +373,7 @@ No. The app and its fonts are served from your own container, and the 3D work ha
 Yes, everyone signs in with the same site password. There are no separate user accounts. To show someone a single model, [share a link](#share-a-model-with-a-link) instead.
 
 **How large can a model be?**
-Uploads are limited by `MAX_UPLOAD_MB`. A one-million-triangle STL (48 MB) opens in a couple of seconds on a desktop computer.
+Uploads are limited by `MAX_UPLOAD_MB`. On a fast desktop computer, an STL with one million triangles (50 MB) opens in 2 to 3 seconds and one with ten million (500 MB) in about 8. See [System requirements](#system-requirements) for the memory this takes.
 
 ## Support the project
 
@@ -323,6 +386,10 @@ If it made you happy, you can also buy me a spool of filament. Donations in Sola
 ```
 EKbQ1joicT41aVykmsuNhehqF7CN76PjntAVDxAEMatr
 ```
+
+## Credits
+
+The surroundings in the renders are lit by photos from [Poly Haven](https://polyhaven.com), which are free for any use (CC0).
 
 ## Development
 

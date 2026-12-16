@@ -1,6 +1,6 @@
 {
   "name": "meshelf",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Self-hosted library and 3D viewer for STL models, with measuring and filament and resin estimates",
   "repository": "github:Arboff/meshelf",
   "private": true,
@@ -28,6 +28,7 @@
     "@types/three": "^0.187.0",
     "@types/yazl": "^3.3.1",
     "@vitejs/plugin-react": "^6.3.1",
+    "clipper2-ts": "^3.0.0",
     "lucide-react": "^1.93.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

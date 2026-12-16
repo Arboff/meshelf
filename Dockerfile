@@ -9,7 +9,7 @@ RUN npm run typecheck && npm run build && npm prune --omit=dev
 
 FROM node:24-alpine
 LABEL org.opencontainers.image.title="Meshelf" \
-      org.opencontainers.image.description="Self-hosted STL library and 3D model viewer with measuring and filament and resin estimates" \
+      org.opencontainers.image.description="Self-hosted STL library and 3D model viewer with realistic renders, print simulation and measuring" \
       org.opencontainers.image.url="https://github.com/Arboff/meshelf" \
       org.opencontainers.image.source="https://github.com/Arboff/meshelf"
 ENV NODE_ENV=production PORT=3865 DATA_DIR=/data RUN_AS_UID=1000

@@ -19,6 +19,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Folder, Model } from '../../shared/types.ts';
 import { MM_PER } from '../../shared/types.ts';
 import { api } from '../api.ts';
+import { prefetchMesh } from '../meshes.ts';
 import { childrenOf, folderUrl, lastFolder, pathOf, trail, within } from '../folders.ts';
 import { go, link } from '../router.ts';
 import { complain, destroyModels, lock, moveInto, removeFolder, restoreModel, toast, trashModels, useApp } from '../state.ts';
@@ -449,9 +450,20 @@ function Tile({ model, where, picked, load, onPick }: {
       </li>
     );
   }
+  // Pointing at a model is a good sign that it is about to be opened; on a phone, touching it is.
+  let pointing = 0;
+  const fetchEarly = () => prefetchMesh(api.mesh(model));
   return (
     <li className="tile" {...dragging(load)}>
-      <a draggable={false} {...link(`/model/${model.id}`)}>
+      <a
+        draggable={false}
+        {...link(`/model/${model.id}`)}
+        onPointerEnter={(event) => {
+          if (event.pointerType === 'mouse') pointing = window.setTimeout(fetchEarly, 70);
+        }}
+        onPointerLeave={() => clearTimeout(pointing)}
+        onPointerDown={fetchEarly}
+      >
         {picture}
         {text}
       </a>

@@ -3,8 +3,12 @@ import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
+import { completePrint } from '../shared/defaults.ts';
 import type { Model } from '../shared/types.ts';
+import { gunzipSync } from 'node:zlib';
 import { buildApp } from '../server/app.ts';
+import { centred, unpackMesh } from '../shared/mesh.ts';
+import { parseStl } from '../shared/stl.ts';
 import { Auth } from '../server/auth.ts';
 import { safeFileName, Store } from '../server/store.ts';
 import { asciiStl, binaryStl, box, cylinder } from './shapes.ts';
@@ -289,16 +293,99 @@ test('a shared link opens one model for reading, and nothing else', async () => 
   assert.equal((await call('GET', `/api/shared/${second}`)).status, 404);
 });
 
+test('the viewer gets a small exact copy that browsers may keep, except for private models', async () => {
+  const cookie = await signIn('vault-pass');
+  const model = await addBox(cookie, 'packed', 43);
+  const gzip = { 'accept-encoding': 'gzip' };
+  const answer = await call('GET', `/api/models/${model.id}/mesh`, { cookie, headers: gzip });
+  assert.equal(answer.status, 200);
+  assert.match(String(answer.headers['cache-control']), /immutable/);
+  assert.equal(Number(answer.headers['content-length']), answer.raw.length);
+  const full = gunzipSync(answer.raw);
+  assert.equal(Number(answer.headers['x-full-size']), full.length);
+  const { positions } = unpackMesh(full.buffer.slice(full.byteOffset, full.byteOffset + full.length) as ArrayBuffer);
+  assert.deepEqual(positions, centred(parseStl(binaryStl(box(43, 44, 45)).buffer)).positions);
+
+  // Without gzip there is nothing to send, and the page asks for the STL instead.
+  assert.equal((await call('GET', `/api/models/${model.id}/mesh`, { cookie })).status, 204);
+  await call('PATCH', `/api/models/${model.id}`, { cookie, body: { private: true } });
+  assert.equal((await call('GET', `/api/models/${model.id}/mesh`, { cookie, headers: gzip })).headers['cache-control'], 'no-store');
+  const visitor = await signIn('site-pass');
+  assert.equal((await call('GET', `/api/models/${model.id}/mesh`, { cookie: visitor, headers: gzip })).status, 404);
+});
+
+test('a new size is saved with the model while the uploaded file stays as it was', async () => {
+  const cookie = await signIn('site-pass');
+  const file = binaryStl(box(10, 20, 30, [5, 5, 5]));
+  const { id } = (await upload(cookie, 'resize.stl', file)).json<Model>();
+  const measurements = [
+    { id: 'a', kind: 'distance', points: [[0, 0, 0], [10, 0, 0]], gap: 10 },
+    { id: 'b', kind: 'circle', center: [0, 0, 5], normal: [0, 0, 1], radius: 4 },
+  ];
+  await call('PATCH', `/api/models/${id}`, { cookie, body: { measurements } });
+
+  const double = (await call('PATCH', `/api/models/${id}`, { cookie, body: { scale: [2, 2, 2] } })).json<Model>();
+  assert.deepEqual(double.stats.max.map((hi, k) => hi - double.stats.min[k]), [20, 40, 60]);
+  assert.ok(Math.abs(double.stats.volume - 48_000) < 0.1);
+  assert.ok(Math.abs(double.stats.area - 4 * 2 * (200 + 300 + 600)) < 0.1);
+  assert.deepEqual(double.measurements, [
+    { id: 'a', kind: 'distance', points: [[0, 0, 0], [20, 0, 0]], gap: 20 },
+    { id: 'b', kind: 'circle', center: [0, 0, 10], normal: [0, 0, 1], radius: 8 },
+  ]);
+
+  assert.deepEqual(new Uint8Array((await call('GET', `/api/models/${id}/file`, { cookie })).raw), file);
+  const resized = await call('GET', `/api/models/${id}/file?size=saved`, { cookie });
+  assert.match(String(resized.headers['content-disposition']), /resize \(resized\)\.stl/);
+  assert.equal(Number(resized.headers['content-length']), resized.raw.length);
+  const corners = parseStl(resized.raw.buffer.slice(resized.raw.byteOffset, resized.raw.byteOffset + resized.raw.length) as ArrayBuffer);
+  assert.deepEqual(corners, parseStl(file.buffer).map((v) => v * 2));
+
+  // Stretched one way only, a round hole is no longer round, so its diameter goes.
+  const tall = (await call('PATCH', `/api/models/${id}`, { cookie, body: { scale: [2, 4, 2] } })).json<Model>();
+  assert.deepEqual(tall.measurements.map((m) => m.id), ['a']);
+  const back = (await call('PATCH', `/api/models/${id}`, { cookie, body: { scale: [1, 1, 1] } })).json<Model>();
+  assert.ok(Math.abs(back.stats.volume - 6000) < 0.01);
+  for (const scale of [[0, 1, 1], [1, 1], [1, 1, 1e9], [1, 1, -1], 'big']) {
+    assert.equal((await call('PATCH', `/api/models/${id}`, { cookie, body: { scale } })).status, 400);
+  }
+
+  // A shared link hands out the saved size.
+  await call('PATCH', `/api/models/${id}`, { cookie, body: { scale: [3, 3, 3] } });
+  const { token } = (await call('POST', `/api/models/${id}/share`, { cookie })).json().share;
+  assert.deepEqual((await call('GET', `/api/shared/${token}`)).json().model.scale, [3, 3, 3]);
+  const guest = (await call('GET', `/api/shared/${token}/file`)).raw;
+  assert.equal(Math.max(...parseStl(guest.buffer.slice(guest.byteOffset, guest.byteOffset + guest.length) as ArrayBuffer)), 3 * Math.max(...parseStl(file.buffer)));
+});
+
+test('text STLs can be resized too', async () => {
+  const cookie = await signIn('site-pass');
+  const { id } = (await upload(cookie, 'text.stl', asciiStl(box(7, 8, 9)))).json<Model>();
+  await call('PATCH', `/api/models/${id}`, { cookie, body: { scale: [0.5, 0.5, 0.5] } });
+  const { raw } = await call('GET', `/api/models/${id}/file?size=saved`, { cookie });
+  const corners = parseStl(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.length) as ArrayBuffer);
+  assert.deepEqual(corners, parseStl(binaryStl(box(7, 8, 9)).buffer).map((v) => v / 2));
+});
+
+test('every answer names the version, so an open tab notices an update', async () => {
+  const before = (await call('GET', '/api/health')).headers['x-meshelf-version'];
+  assert.match(String(before), /^[0-9a-f]{12}$/);
+  await writeFile(path.join(root, 'dist', 'index.html'), '<!doctype html><title>Meshelf, newer</title>');
+  const newer = await start();
+  const after = (await newer.inject('/api/health')).headers['x-meshelf-version'];
+  await newer.close();
+  assert.notEqual(after, before);
+});
+
 test('a library saved by the first version opens unchanged', async () => {
   const { mkdir, readFile } = await import('node:fs/promises');
   const id = '00000000-0000-4000-8000-000000000001';
   const dir = path.join(root, 'old', 'models', id);
   await mkdir(dir, { recursive: true });
-  const meta = { id, name: 'Old one', private: false, deletedAt: null, createdAt: '2026-12-16T00:00:00.000Z', tags: ['a'] };
+  const meta = { id, name: 'Old one', private: false, deletedAt: null, createdAt: '2026-12-16T00:00:00.000Z', tags: ['a'], print: { process: 'resin', resin: { wall: 3 } } };
   await writeFile(path.join(dir, 'meta.json'), JSON.stringify(meta));
   const old = new Store(path.join(root, 'old'), MAX);
   await old.open();
-  assert.deepEqual(old.list(false), [{ ...meta, folder: null, share: null }]);
+  assert.deepEqual(old.list(false), [{ ...meta, print: completePrint(meta.print), folder: null, share: null, scale: [1, 1, 1] }]);
   assert.equal(await readFile(path.join(dir, 'meta.json'), 'utf8'), JSON.stringify(meta));
 });
 

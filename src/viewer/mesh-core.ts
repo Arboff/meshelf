@@ -1,34 +1,11 @@
 import { DoubleSide, Ray, Vector3 } from 'three';
 import type { HitPointInfo, MeshBVH } from 'three-mesh-bvh';
-import type { StlStats, Vec3 } from '../../shared/types.ts';
-import { StatsBuilder } from '../../shared/stl.ts';
+import { tableSize, weld, type Welded } from '../../shared/mesh.ts';
+import type { Vec3 } from '../../shared/types.ts';
 
 /** Two faces meeting more sharply than this form a visible edge; softer joins are shaded smooth. */
 const CREASE = Math.cos((32 * Math.PI) / 180);
 export const OVERHANG_COS = Math.cos(Math.PI / 4);
-
-export interface CentredMesh {
-  /** Triangle corners relative to the centre of the bounding box, which keeps 32-bit precision for far-off parts. */
-  positions: Float32Array<ArrayBuffer>;
-  center: Vec3;
-  stats: StlStats;
-}
-
-export function centreMesh(corners: Float64Array): CentredMesh {
-  const stats = new StatsBuilder();
-  for (let i = 0; i < corners.length; i += 9) {
-    stats.add(
-      corners[i], corners[i + 1], corners[i + 2],
-      corners[i + 3], corners[i + 4], corners[i + 5],
-      corners[i + 6], corners[i + 7], corners[i + 8],
-    );
-  }
-  const done = stats.finish();
-  const center = done.min.map((lo, k) => (lo + done.max[k]) / 2) as Vec3;
-  const positions = new Float32Array(corners.length);
-  for (let i = 0; i < corners.length; i++) positions[i] = corners[i] - center[i % 3];
-  return { positions, center, stats: done };
-}
 
 export interface Topology {
   /** Welded vertex number for every triangle corner. */
@@ -44,51 +21,6 @@ export interface Topology {
   normals: Float32Array<ArrayBuffer>;
   /** Edges that do not join exactly two faces. 0 means the mesh is watertight. */
   openEdges: number;
-}
-
-function tableSize(n: number) {
-  let size = 16;
-  while (size < n * 2) size *= 2;
-  return size;
-}
-
-function weld(positions: Float32Array, step: number) {
-  const n = positions.length / 3;
-  let keys: Int32Array;
-  if (step === 0) {
-    const clean = new Float32Array(positions.length);
-    for (let i = 0; i < clean.length; i++) clean[i] = positions[i] + 0; // turns -0 into 0
-    keys = new Int32Array(clean.buffer);
-  } else {
-    keys = new Int32Array(positions.length);
-    for (let i = 0; i < keys.length; i++) keys[i] = Math.round(positions[i] / step);
-  }
-  const size = tableSize(n);
-  const table = new Int32Array(size).fill(-1);
-  const corner = new Uint32Array(n);
-  const first = new Uint32Array(n);
-  let count = 0;
-  for (let i = 0; i < n; i++) {
-    const x = keys[i * 3], y = keys[i * 3 + 1], z = keys[i * 3 + 2];
-    let h = (Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(z, 83492791)) >>> 0;
-    h = (Math.imul(h ^ (h >>> 15), 0x2c1b3c6d) >>> 0) & (size - 1);
-    for (;;) {
-      const v = table[h];
-      if (v === -1) {
-        table[h] = count;
-        first[count] = i;
-        corner[i] = count++;
-        break;
-      }
-      const j = first[v] * 3;
-      if (keys[j] === x && keys[j + 1] === y && keys[j + 2] === z) {
-        corner[i] = v;
-        break;
-      }
-      h = (h + 1) & (size - 1);
-    }
-  }
-  return { corner, vertexCorner: first.slice(0, count) };
 }
 
 function buildEdges(corner: Uint32Array) {
@@ -134,8 +66,8 @@ function buildEdges(corner: Uint32Array) {
   return { lo, hi, uses, triA, triB, ofCorner, count, open };
 }
 
-export function buildTopology(positions: Float32Array): Topology {
-  let welded = weld(positions, 0);
+export function buildTopology(positions: Float32Array, known?: Welded): Topology {
+  let welded = known ?? weld(positions, 0);
   let edges = buildEdges(welded.corner);
   if (edges.open > 0) {
     // Some exporters round shared corners differently; try again with a small tolerance.
@@ -158,7 +90,7 @@ export function buildTopology(positions: Float32Array): Topology {
     const ux = positions[p + 3] - positions[p], uy = positions[p + 4] - positions[p + 1], uz = positions[p + 5] - positions[p + 2];
     const vx = positions[p + 6] - positions[p], vy = positions[p + 7] - positions[p + 1], vz = positions[p + 8] - positions[p + 2];
     const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-    const length = Math.hypot(nx, ny, nz);
+    const length = Math.sqrt(nx * nx + ny * ny + nz * nz);
     faceArea[t] = length / 2;
     if (length > 0) {
       faceNormal[t * 3] = nx / length;
@@ -204,23 +136,21 @@ export function buildTopology(positions: Float32Array): Topology {
     edgeFlags,
     edges: edgeList,
     edgePositions,
-    normals: smoothNormals(positions, corner, vertexCorner.length, faceNormal, faceArea, alike),
+    normals: smoothNormals(positions, corner, vertexCorner.length, faceNormal, faceArea),
     openEdges: edges.open,
   };
 }
+
+/** A vertex where all faces point within this of their average has no crease anywhere around it. */
+const GENTLE = Math.cos((15.5 * Math.PI) / 180);
+/** More faces than this in one point come from broken files and would take forever to compare. */
+const CROWD = 400;
 
 /**
  * Blends normals across soft joins only. Weighting by area keeps large flat faces
  * flat where they run into a fillet.
  */
-function smoothNormals(
-  positions: Float32Array,
-  corner: Uint32Array,
-  vertices: number,
-  faceNormal: Float32Array,
-  faceArea: Float32Array,
-  alike: (a: number, b: number) => number,
-) {
+function smoothNormals(positions: Float32Array, corner: Uint32Array, vertices: number, faceNormal: Float32Array, faceArea: Float32Array) {
   const start = new Uint32Array(vertices + 1);
   for (let i = 0; i < corner.length; i++) start[corner[i] + 1]++;
   for (let v = 0; v < vertices; v++) start[v + 1] += start[v];
@@ -228,33 +158,58 @@ function smoothNormals(
   const around = new Uint32Array(corner.length);
   for (let i = 0; i < corner.length; i++) around[fill[corner[i]]++] = i;
 
-  const weight = new Float32Array(corner.length);
-  for (let i = 0; i < corner.length; i++) {
-    const t = (i / 3) | 0, k = i % 3;
-    const p = i * 3, q = (t * 3 + ((k + 1) % 3)) * 3, r = (t * 3 + ((k + 2) % 3)) * 3;
-    const ux = positions[q] - positions[p], uy = positions[q + 1] - positions[p + 1], uz = positions[q + 2] - positions[p + 2];
-    const vx = positions[r] - positions[p], vy = positions[r + 1] - positions[p + 1], vz = positions[r + 2] - positions[p + 2];
-    const lengths = Math.hypot(ux, uy, uz) * Math.hypot(vx, vy, vz);
-    weight[i] = lengths > 0 ? Math.acos(Math.max(-1, Math.min(1, (ux * vx + uy * vy + uz * vz) / lengths))) * faceArea[t] : 0;
-  }
-
   const normals = new Float32Array(positions.length);
-  for (let i = 0; i < corner.length; i++) {
-    const t = (i / 3) | 0, v = corner[i];
-    let x = 0, y = 0, z = 0;
-    if (start[v + 1] - start[v] <= 400) {
-      for (let k = start[v]; k < start[v + 1]; k++) {
-        const j = around[k], other = (j / 3) | 0;
-        if (alike(t, other) < CREASE) continue;
-        x += faceNormal[other * 3] * weight[j];
-        y += faceNormal[other * 3 + 1] * weight[j];
-        z += faceNormal[other * 3 + 2] * weight[j];
-      }
+  const put = (i: number, x: number, y: number, z: number) => {
+    const length = Math.sqrt(x * x + y * y + z * z);
+    const t = length > 0 ? -1 : ((i / 3) | 0) * 3;
+    normals[i * 3] = t < 0 ? x / length : faceNormal[t];
+    normals[i * 3 + 1] = t < 0 ? y / length : faceNormal[t + 1];
+    normals[i * 3 + 2] = t < 0 ? z / length : faceNormal[t + 2];
+  };
+  // The faces around one vertex, side by side: direction, and direction times weight.
+  const n = new Float64Array(CROWD * 3), w = new Float64Array(CROWD * 3);
+  for (let v = 0; v < vertices; v++) {
+    const from = start[v], count = start[v + 1] - from;
+    if (count > CROWD) {
+      for (let k = 0; k < count; k++) put(around[from + k], 0, 0, 0);
+      continue;
     }
-    const length = Math.hypot(x, y, z);
-    normals[i * 3] = length > 0 ? x / length : faceNormal[t * 3];
-    normals[i * 3 + 1] = length > 0 ? y / length : faceNormal[t * 3 + 1];
-    normals[i * 3 + 2] = length > 0 ? z / length : faceNormal[t * 3 + 2];
+    let sx = 0, sy = 0, sz = 0, mx = 0, my = 0, mz = 0;
+    for (let k = 0; k < count; k++) {
+      const i = around[from + k], t = (i / 3) | 0, c = i - t * 3;
+      const p = i * 3, q = (t * 3 + (c === 2 ? 0 : c + 1)) * 3, r = (t * 3 + (c === 0 ? 2 : c - 1)) * 3;
+      const ux = positions[q] - positions[p], uy = positions[q + 1] - positions[p + 1], uz = positions[q + 2] - positions[p + 2];
+      const vx = positions[r] - positions[p], vy = positions[r + 1] - positions[p + 1], vz = positions[r + 2] - positions[p + 2];
+      const lengths = Math.sqrt((ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz));
+      const weight = lengths > 0 ? Math.acos(Math.max(-1, Math.min(1, (ux * vx + uy * vy + uz * vz) / lengths))) * faceArea[t] : 0;
+      const x = faceNormal[t * 3], y = faceNormal[t * 3 + 1], z = faceNormal[t * 3 + 2];
+      n[k * 3] = x;
+      n[k * 3 + 1] = y;
+      n[k * 3 + 2] = z;
+      sx += w[k * 3] = x * weight;
+      sy += w[k * 3 + 1] = y * weight;
+      sz += w[k * 3 + 2] = z * weight;
+      mx += x;
+      my += y;
+      mz += z;
+    }
+    const mean = Math.sqrt(mx * mx + my * my + mz * mz);
+    let gentle = mean > 0;
+    for (let k = 0; k < count && gentle; k++) gentle = n[k * 3] * mx + n[k * 3 + 1] * my + n[k * 3 + 2] * mz > GENTLE * mean;
+    if (gentle) {
+      for (let k = 0; k < count; k++) put(around[from + k], sx, sy, sz);
+      continue;
+    }
+    for (let k = 0; k < count; k++) {
+      let x = 0, y = 0, z = 0;
+      for (let j = 0; j < count; j++) {
+        if (n[k * 3] * n[j * 3] + n[k * 3 + 1] * n[j * 3 + 1] + n[k * 3 + 2] * n[j * 3 + 2] < CREASE) continue;
+        x += w[j * 3];
+        y += w[j * 3 + 1];
+        z += w[j * 3 + 2];
+      }
+      put(around[from + k], x, y, z);
+    }
   }
   return normals;
 }

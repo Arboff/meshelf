@@ -1,17 +1,23 @@
 import cookie from '@fastify/cookie';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
-import { createReadStream } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { Readable } from 'node:stream';
+import { Readable } from 'node:stream';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import yazl from 'yazl';
+import { isOriginal } from '../shared/scale.ts';
 import type { Model, SharedModel } from '../shared/types.ts';
 import { Auth, SESSION_DAYS } from './auth.ts';
-import { exists, Store, tooLarge, UserError } from './store.ts';
+import { tooLarge, UserError } from './errors.ts';
+import { exists, scaledStl, Store } from './store.ts';
 import * as validate from './validate.ts';
 
 const COOKIE = 'meshelf_session';
+const squeeze = promisify(gzip);
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -25,6 +31,9 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
   const { store, auth, maxBytes, dist, proxies, publicUrl = '' } = options;
   // Behind a proxy every visitor seems to come from the proxy; this finds the real address for the sign-in limit.
   const app = Fastify({ bodyLimit: 2 * 1024 * 1024, requestTimeout: 0, trustProxy: proxies ? (_address, hop) => hop < proxies : false });
+
+  const index = path.join(dist, 'index.html');
+  const version = existsSync(index) ? createHash('sha256').update(readFileSync(index)).digest('hex').slice(0, 12) : '';
 
   app.register(cookie);
   app.addContentTypeParser('application/octet-stream', (_request, payload, done) => done(null, payload));
@@ -43,7 +52,8 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
     const url = request.url.split('?')[0];
     if (!url.startsWith('/api/')) return;
 
-    reply.header('Cache-Control', 'no-store');
+    // Changes with every update of the app, so a tab that was left open notices it is out of date.
+    reply.headers({ 'Cache-Control': 'no-store', 'X-Meshelf-Version': version });
     // Another site, or another app on the same machine, must not be able to act with your cookie.
     const origin = request.headers['sec-fetch-site'];
     if (request.method !== 'GET' && origin && origin !== 'same-origin' && origin !== 'none') {
@@ -57,6 +67,19 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
     const open = url === '/api/login' || url === '/api/session' || url === '/api/health' || byLink;
     if (!open && !request.sid) throw new UserError(401, 'Sign in to continue.');
   });
+
+  // Lists of many models are mostly repetition, so they travel compressed.
+  app.addHook('onSend', async (request, reply, payload) => {
+    if (typeof payload !== 'string' || payload.length < 1500 || reply.hasHeader('Content-Encoding')) return payload;
+    if (!/\bgzip\b/.test(String(request.headers['accept-encoding'] ?? ''))) return payload;
+    reply.headers({ 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' });
+    reply.removeHeader('Content-Length');
+    return squeeze(payload, { level: 5 });
+  });
+
+  /** Once an answer has begun, a failing disk can only cut it short; at least say so in the log. */
+  const readable = (file: string, start = 0) =>
+    createReadStream(file, { start }).on('error', (error) => console.error(`${path.basename(file)} could not be read: ${error.message}`));
 
   app.setErrorHandler((error: Error & { statusCode?: number }, request, reply) => {
     if (error instanceof UserError) return reply.code(error.status).send({ error: error.message, ...error.extra });
@@ -148,11 +171,15 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
 
   type Token = { Params: { token: string } };
   app.get<Token>('/api/shared/:token', async (request): Promise<SharedModel> => {
-    const { name, fileName, size, units, color, orientation, stats, measurements } = store.shared(request.params.token);
+    const { name, fileName, size, sha256, units, color, orientation, scale, stats, measurements } = store.shared(request.params.token);
     const { look, displayUnit } = store.settings;
-    return { model: { name, fileName, size, units, color, orientation, stats, measurements }, look, displayUnit };
+    return { model: { name, fileName, size, sha256, units, color, orientation, scale, stats, measurements }, look, displayUnit };
   });
-  app.get<Token>('/api/shared/:token/file', async (request, reply) => sendStl(store.shared(request.params.token), request, reply));
+  app.get<Token>('/api/shared/:token/file', async (request, reply) => {
+    const model = store.shared(request.params.token);
+    return isOriginal(model.scale) ? sendStl(model, request, reply) : sendResized(model, reply);
+  });
+  app.get<Token>('/api/shared/:token/mesh', async (request, reply) => sendMesh(store.shared(request.params.token), request, reply));
 
   app.get('/api/models', async (request) => store.list(request.seesPrivate));
 
@@ -205,9 +232,43 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
     reply.headers({ ETag: etag, 'Cache-Control': model.private ? 'no-store' : 'private, no-cache' });
     if (!model.private && request.headers['if-none-match'] === etag) return reply.code(304).send();
     reply.headers({ 'Content-Type': 'model/stl', 'Content-Length': model.size, 'Content-Disposition': attachment(model.fileName) });
-    return reply.send(createReadStream(store.stlPath(model.id)));
+    return reply.send(readable(store.stlPath(model.id)));
   };
-  app.get<Id>('/api/models/:id/file', async (request, reply) => sendStl(find(request), request, reply));
+  /** The model at its saved size; the uploaded file stays as it is. */
+  const sendResized = (model: Model, reply: FastifyReply) => {
+    const name = `${model.fileName.replace(/\.stl$/i, '')} (resized).stl`;
+    reply.headers({ 'Content-Type': 'model/stl', 'Content-Length': 84 + model.stats.triangles * 50, 'Content-Disposition': attachment(name) });
+    return reply.send(Readable.from(scaledStl(store.stlPath(model.id), model), { objectMode: false }));
+  };
+  app.get<Id>('/api/models/:id/file', async (request, reply) => {
+    const model = find(request);
+    const resized = (request.query as { size?: string }).size === 'saved' && !isOriginal(model.scale);
+    return resized ? sendResized(model, reply) : sendStl(model, request, reply);
+  });
+
+  /** The compact copy the viewer loads. Its address changes with the file, so browsers may keep it for good. */
+  const sendMesh = async (model: Model, request: FastifyRequest, reply: FastifyReply) => {
+    const file = await store.mesh(model);
+    if (!file || !/\bgzip\b/.test(String(request.headers['accept-encoding'] ?? ''))) return reply.code(204).send();
+    const handle = await open(file, 'r');
+    const size = Buffer.alloc(4);
+    let length: number;
+    try {
+      await handle.read(size, 0, 4, 0);
+      length = (await handle.stat()).size - 4;
+    } finally {
+      await handle.close();
+    }
+    reply.headers({
+      'Content-Type': 'application/octet-stream',
+      'Content-Encoding': 'gzip',
+      'Content-Length': length,
+      'X-Full-Size': size.readUInt32LE(),
+      'Cache-Control': model.private ? 'no-store' : 'private, max-age=31536000, immutable',
+    });
+    return reply.send(readable(file, 4));
+  };
+  app.get<Id>('/api/models/:id/mesh', async (request, reply) => sendMesh(find(request), request, reply));
 
   app.get<Id>('/api/models/:id/thumb', async (request, reply) => {
     const model = find(request);
@@ -251,7 +312,7 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
       'Content-Length': source.size,
       'Content-Disposition': attachment(source.name),
     });
-    return reply.send(createReadStream(store.attachmentPath(model.id, source.name)));
+    return reply.send(readable(store.attachmentPath(model.id, source.name)));
   });
 
   app.delete<Source>('/api/models/:id/source/:name', async (request) => store.detach(find(request).id, request.params.name));
@@ -281,6 +342,7 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
   app.register(fastifyStatic, {
     root: dist,
     wildcard: false,
+    preCompressed: true,
     cacheControl: false,
     setHeaders: (reply, file) => {
       const hashed = file.includes(`${path.sep}assets${path.sep}`);

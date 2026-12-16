@@ -1,10 +1,13 @@
 import { useSyncExternalStore } from 'react';
+import { isOutdated } from './update.ts';
 
 const changed = new Set<() => void>();
 addEventListener('popstate', () => changed.forEach((f) => f()));
 
 export function go(path: string, replace = false) {
   if (path === location.pathname) return;
+  // The next page comes from the new version; this tab still holds the old one.
+  if (isOutdated()) return location.assign(path);
   history[replace ? 'replaceState' : 'pushState'](null, '', path);
   changed.forEach((f) => f());
 }

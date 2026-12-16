@@ -1,5 +1,8 @@
 import { X } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import type { Model } from '../../shared/types.ts';
+import { patchModel } from '../state.ts';
+import { COLORS } from '../viewer/colors.ts';
 
 export function Dialog({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -89,6 +92,31 @@ export function Choices<T extends string>({ label, value, options, onChange }: {
   );
 }
 
+export function ModelColor({ model }: { model: Model }) {
+  const custom = !COLORS.includes(model.color.toLowerCase());
+  return (
+    <fieldset className="swatches">
+      <legend>Model colour</legend>
+      <div>
+        {COLORS.map((color) => (
+          <label key={color} style={{ background: color }}>
+            <input
+              type="radio"
+              name="model-color"
+              aria-label={color}
+              checked={model.color.toLowerCase() === color}
+              onChange={() => void patchModel(model.id, { color })}
+            />
+          </label>
+        ))}
+        <label className={custom ? 'custom on' : 'custom'} style={custom ? { background: model.color } : undefined} title="Pick any colour">
+          <input type="color" aria-label="Any colour" value={model.color} onChange={(event) => void patchModel(model.id, { color: event.target.value })} />
+        </label>
+      </div>
+    </fieldset>
+  );
+}
+
 /** Two or three options that share one bar, for switching what is shown below it. */
 export function Segments<T extends string>({ label, value, options, onChange }: {
   label: string;
@@ -140,7 +168,9 @@ export function NumberField({ label, unit, value, min, max, step, onChange }: {
   const [text, setText] = useState(String(value));
   const focused = useRef(false);
   useEffect(() => {
-    if (!focused.current) setText(String(value));
+    // While typing, the text is left alone unless the value was changed from somewhere else.
+    const typed = Number(text.replace(',', '.'));
+    if (!focused.current || Math.abs(typed - value) > Math.abs(value) * 0.001 + 0.01) setText(String(value));
   }, [value]);
   const parsed = Number(text.replace(',', '.'));
   const valid = text.trim() !== '' && Number.isFinite(parsed) && parsed >= min && parsed <= max;
