@@ -1,4 +1,4 @@
-import type { Model, ModelPatch, Session, Settings, Unit } from '../shared/types.ts';
+import type { Folder, Model, ModelPatch, Session, Settings, SharedModel, Unit } from '../shared/types.ts';
 
 export class ApiError extends Error {
   status: number;
@@ -38,6 +38,7 @@ async function request(method: string, url: string, body?: unknown): Promise<Res
 }
 const json = async <T>(method: string, url: string, body?: unknown) => (await request(method, url, body)).json() as Promise<T>;
 const model = (id: string) => `/api/models/${id}`;
+const shared = (token: string) => `/api/shared/${token}`;
 
 export const api = {
   session: (active: boolean) => json<Session>('GET', `/api/session${active ? '?active=1' : ''}`),
@@ -55,12 +56,22 @@ export const api = {
   saveThumb: (id: string, image: Blob) => json<Model>('PUT', `${model(id)}/thumb`, image),
   detach: (id: string, name: string) => json<Model>('DELETE', `${model(id)}/source/${encodeURIComponent(name)}`),
 
+  share: (id: string) => json<Model>('POST', `${model(id)}/share`, {}),
+  unshare: (id: string) => json<Model>('DELETE', `${model(id)}/share`),
+  shared: (token: string) => json<SharedModel>('GET', shared(token)),
+
+  folders: () => json<Folder[]>('GET', '/api/folders'),
+  addFolder: (name: string, parent: string | null) => json<Folder>('POST', '/api/folders', { name, parent }),
+  editFolder: (id: string, patch: Partial<Omit<Folder, 'id'>>) => json<Folder>('PATCH', `/api/folders/${id}`, patch),
+  removeFolder: async (id: string) => void (await request('DELETE', `/api/folders/${id}`)),
+
   fileUrl: (id: string) => `${model(id)}/file`,
+  sharedFileUrl: (token: string) => `${shared(token)}/file`,
   sourceUrl: (id: string, name: string) => `${model(id)}/source/${encodeURIComponent(name)}`,
   thumbUrl: (m: Model) => `${model(m.id)}/thumb?v=${m.thumb}`,
 
-  async file(id: string, size: number, onProgress?: (share: number) => void): Promise<ArrayBuffer> {
-    const response = await request('GET', `${model(id)}/file`);
+  async download(url: string, size: number, onProgress?: (share: number) => void): Promise<ArrayBuffer> {
+    const response = await request('GET', url);
     if (!response.body || !onProgress) return response.arrayBuffer();
     const out = new Uint8Array(size);
     const reader = response.body.getReader();
@@ -78,11 +89,12 @@ export const api = {
 
   uploadModel(
     file: File,
-    options: { units: Unit; private: boolean; duplicate?: boolean },
+    options: { units: Unit; private: boolean; folder: string | null; duplicate?: boolean },
     onProgress: (share: number) => void,
   ): Promise<Model> {
     const query = new URLSearchParams({ filename: file.name, units: options.units });
     if (options.private) query.set('private', '1');
+    if (options.folder) query.set('folder', options.folder);
     if (options.duplicate) query.set('duplicate', '1');
     return send(`/api/models?${query}`, file, onProgress);
   },

@@ -182,6 +182,23 @@ svg {
   color: var(--ink);
   background: var(--pick);
 }
+.icon-button.lit {
+  color: var(--mat);
+  background: var(--pick);
+}
+.quiet-button[aria-pressed='true'] {
+  color: var(--ink);
+  background: var(--pick);
+}
+.credit {
+  color: var(--soft);
+  font-size: 15px;
+}
+.credit a {
+  color: var(--ink);
+  font-weight: 600;
+  text-underline-offset: 3px;
+}
 .row-actions {
   display: flex;
   flex-wrap: wrap;
@@ -269,6 +286,23 @@ progress::-moz-progress-bar {
   color: var(--notice-ink);
   font-size: 15px;
   overflow-wrap: anywhere;
+}
+
+.notice p {
+  margin-top: 3px;
+}
+.notice a {
+  font-weight: 600;
+  text-underline-offset: 3px;
+}
+/* A text box with the button that acts on it */
+.naming {
+  display: flex;
+  gap: 6px;
+}
+.naming input {
+  min-width: 0;
+  text-overflow: ellipsis;
 }
 
 .choices > div {
@@ -587,11 +621,16 @@ progress::-moz-progress-bar {
   justify-content: flex-end;
   gap: 8px;
 }
+.dialog-actions.spread {
+  justify-content: space-between;
+  align-items: center;
+}
 
 /* Sign in: the mat itself, with its grid and its printed edge */
 .login {
   min-height: 100dvh;
   display: grid;
+  grid-template-rows: 1fr auto;
   place-items: center;
   padding: 24px;
   background:
@@ -634,11 +673,20 @@ progress::-moz-progress-bar {
   color: #ffd9d2;
   font-size: 15px;
 }
+.login .credit,
+.login .credit a {
+  color: #fff;
+}
 .login :focus-visible {
   outline-color: #fff;
 }
 
 /* Library */
+.library {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+}
 .library-head {
   position: sticky;
   top: 0;
@@ -717,7 +765,54 @@ progress::-moz-progress-bar {
 }
 
 .library main {
-  padding: 18px clamp(14px, 3vw, 36px) calc(40px + env(safe-area-inset-bottom));
+  flex: 1;
+  padding: 18px clamp(14px, 3vw, 36px) 40px;
+}
+.library-foot {
+  padding: 0 clamp(14px, 3vw, 36px) calc(18px + env(safe-area-inset-bottom));
+}
+
+/* An open folder: the way up, its name, and what can be done with it */
+.folder-head {
+  display: grid;
+  grid-template-columns: minmax(0, auto) 1fr;
+  align-items: center;
+  column-gap: 10px;
+  margin-bottom: 14px;
+}
+.folder-head nav {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  margin-left: -8px;
+  font-size: 15px;
+}
+.folder-head nav a {
+  padding: 5px 8px;
+  border-radius: var(--r);
+  color: var(--soft);
+  text-decoration: none;
+}
+.folder-head nav a + a::before {
+  content: '/';
+  margin: 0 9px 0 -9px;
+  opacity: 0.6;
+}
+.folder-head nav a:hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.folder-head nav a[data-over] {
+  background: var(--mat);
+  color: var(--on-mat);
+}
+.folder-head h1 {
+  font: 800 44px/1 var(--tall);
+  overflow-wrap: anywhere;
+}
+.folder-head > div {
+  display: flex;
 }
 .filters {
   display: flex;
@@ -778,6 +873,68 @@ progress::-moz-progress-bar {
   font-size: 15px;
 }
 
+/* Folders: the fronts of small drawers, with a peek at what is inside */
+.drawers {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px 18px;
+  margin-bottom: 26px;
+}
+.drawers:last-child {
+  margin-bottom: 0;
+}
+.drawer {
+  min-width: 0;
+}
+.drawer a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 72px;
+  padding: 8px 8px 8px 15px;
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--soft);
+  font-size: 15px;
+  line-height: 1.3;
+  text-decoration: none;
+}
+.drawer a:hover {
+  box-shadow: inset 0 0 0 2px var(--mat);
+}
+.drawer[data-over] a {
+  background: var(--mat);
+  color: var(--on-mat);
+}
+.drawer strong {
+  display: block;
+  color: var(--ink);
+  font-size: 18px;
+  font-weight: 650;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+.drawer[data-over] strong {
+  color: inherit;
+}
+.drawer-peek {
+  display: flex;
+  gap: 4px;
+  flex: none;
+}
+.drawer-peek img {
+  width: 56px;
+  height: 56px;
+  border-radius: 6px;
+  background: var(--picture);
+  object-fit: contain;
+}
+.drawer-peek svg {
+  margin: 18px;
+  stroke-width: 1.5;
+}
+
 .shelf {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
@@ -786,12 +943,43 @@ progress::-moz-progress-bar {
 .tile {
   min-width: 0;
 }
-.tile > a {
+.tile > a,
+.tile > button[aria-pressed] {
   display: block;
-  text-decoration: none;
+  width: 100%;
+  padding: 0;
+  border: 0;
   border-radius: 10px;
+  background: none;
+  text-align: left;
+  text-decoration: none;
+}
+.tile-check {
+  position: absolute;
+  top: 9px;
+  left: 9px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 2px solid #14594d;
+  border-radius: 50%;
+  background: #fff;
+}
+[aria-pressed='true'] > .tile-picture > .tile-check {
+  background: #14594d;
+  color: #fff;
+}
+.tile-check svg {
+  width: 17px;
+  height: 17px;
+  stroke-width: 3;
+}
+[aria-pressed='true'] > .tile-picture {
+  box-shadow: inset 0 0 0 3px var(--mat);
 }
 .tile-picture {
+  position: relative;
   display: grid;
   place-items: center;
   aspect-ratio: 4 / 3;
@@ -810,7 +998,8 @@ progress::-moz-progress-bar {
   stroke-width: 1;
   color: #8ba39c;
 }
-.tile > a:hover .tile-picture {
+.tile > a:hover .tile-picture,
+.tile > button[aria-pressed='false']:hover .tile-picture {
   box-shadow: inset 0 0 0 2px var(--mat);
 }
 .tile-text {
@@ -837,8 +1026,42 @@ progress::-moz-progress-bar {
   margin-right: 5px;
   vertical-align: -1px;
 }
+.tile-text .tile-where {
+  flex: 1 0 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tile-where svg {
+  width: 15px;
+  height: 15px;
+  vertical-align: -2px;
+}
 .tile > .button {
   margin-top: 9px;
+}
+.pick-bar {
+  position: sticky;
+  bottom: calc(12px + env(safe-area-inset-bottom));
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: max-content;
+  max-width: calc(100% - 16px);
+  margin: 0 auto 12px;
+  padding: 7px 7px 7px 16px;
+  border-radius: 10px;
+  background: var(--paper);
+  box-shadow: 0 3px 20px rgb(12 34 30 / 0.28);
+}
+.pick-bar strong {
+  min-width: 112px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.library:has(.pick-bar) ~ .toast-place {
+  bottom: calc(80px + env(safe-area-inset-bottom));
 }
 
 .empty {
@@ -1144,6 +1367,29 @@ progress::-moz-progress-bar {
 .views svg {
   width: 18px;
   height: 18px;
+}
+
+/* A shared model: the same stage without the panels */
+.workbench.shared {
+  grid-template: 'head' auto 'stage' minmax(0, 1fr) 'foot' auto / minmax(0, 1fr);
+}
+.shared .bench-head h1 {
+  flex: 0 1 auto;
+  padding-left: 6px;
+}
+.shared-size {
+  display: flex;
+  flex: 1;
+  gap: 16px;
+  margin-left: 10px;
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.shared-foot {
+  grid-area: foot;
+  padding: 7px 18px calc(7px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
 }
 
 .panel-tabs {
@@ -1537,6 +1783,65 @@ progress::-moz-progress-bar {
 }
 
 @media (max-width: 640px) {
+  .shared .bench-head {
+    flex-wrap: wrap;
+    column-gap: 6px;
+    padding-inline: 8px;
+  }
+  .shared .bench-head h1 {
+    flex: 1 1 0;
+  }
+  .shared-size {
+    order: 1;
+    flex: 1 0 100%;
+    margin: -4px 0 4px 6px;
+    font-size: 15px;
+  }
+  .drawers {
+    grid-template-columns: 1fr 1fr;
+    gap: 8px 12px;
+    margin-bottom: 20px;
+  }
+  .drawer a {
+    min-height: 62px;
+    padding: 6px 6px 6px 12px;
+    font-size: 14px;
+  }
+  .drawer strong {
+    font-size: 16px;
+  }
+  .drawer-peek img {
+    width: 44px;
+    height: 44px;
+  }
+  .drawer-peek img + img {
+    display: none;
+  }
+  .drawer-peek svg {
+    margin: 12px;
+  }
+  .folder-head {
+    margin-bottom: 10px;
+  }
+  .folder-head h1 {
+    font-size: 36px;
+  }
+  .pick-bar {
+    width: calc(100% - 16px);
+    gap: 5px;
+    padding-left: 12px;
+  }
+  .pick-bar strong {
+    flex: 1;
+    min-width: 0;
+    font-size: 15px;
+  }
+  .pick-bar .button {
+    padding-inline: 10px;
+  }
+  .pick-bar .button svg {
+    display: none;
+  }
   .library-head {
     flex-wrap: wrap;
     gap: 8px 10px;

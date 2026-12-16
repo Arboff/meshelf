@@ -20,6 +20,7 @@
   <a href="#install-on-coolify">Coolify</a> ·
   <a href="#install-with-docker-compose">Docker Compose</a> ·
   <a href="#open-it">Open it</a> ·
+  <a href="#share-a-model-with-a-link">Share links</a> ·
   <a href="#settings-env">Settings</a> ·
   <a href="#support-the-project">Support</a>
 </p>
@@ -36,7 +37,7 @@ docker run -d --name meshelf -p 3865:3865 -e SITE_PASSWORD='choose-a-password' -
 
 Open **http://localhost:3865** and sign in.
 
-![Meshelf library with STL model thumbnails, tags and search](docs/library.jpg)
+![Meshelf library with folders, STL model thumbnails, tags and search](docs/library.jpg)
 
 ## Why Meshelf
 
@@ -46,7 +47,8 @@ Open **http://localhost:3865** and sign in.
 - **Measuring that snaps.** Distance, wall thickness, angle and diameter, with snapping to corners, edges and holes. Measurements are saved with the model.
 - **Filament and resin estimates.** Grams, metres, millilitres and cost, worked out from walls, infill and supports, before you open a slicer.
 - **Private models.** A second password hides the models you don't want everyone to see.
-- **Tidy.** Names, tags, notes, search, a trash you can undo, and a ZIP backup of everything.
+- **Share with a link.** Send one model to a friend or a client. They view it in 3D, measure it and download it without a password, and see nothing else.
+- **Tidy.** Folders inside folders, tags, notes, search, a trash you can undo, and a ZIP backup of everything.
 - **Keeps the source.** Attach the AutoCAD DWG, or any other file, next to its STL.
 - **Good on a phone.** Measure by touch, with a magnifier under your finger.
 - **Runs on Intel, AMD and ARM**, including Apple Silicon Macs and a 64-bit Raspberry Pi.
@@ -63,13 +65,51 @@ Open **http://localhost:3865** and sign in.
 
 ![Section view of a vase with colour, surface and background options](docs/section-view.jpg)
 
+### Share an STL file with a link
+
+![Sharing an STL model with a link, and what the other person sees on a phone](docs/share.jpg)
+
 ### Made for phones too
 
 ![Meshelf on a phone: library, measuring and print estimate](docs/phone.jpg)
 
 ## Install on Coolify
 
-You only paste a compose file. There is nothing to upload and no repository to connect.
+There are two ways. Both keep your models in the `meshelf-data` volume when you redeploy.
+
+| | Connect GitHub | Paste a compose file |
+| --- | --- | --- |
+| Uses | This repository, built on your server | The ready-made image |
+| Updates | Deploys by itself on every push | You pull the latest image and redeploy |
+| Best for | Changing Meshelf, or automatic updates from your own copy | Just running it |
+
+### Connect GitHub
+
+This uses Coolify's **Git Repository (with GitHub App)** source, with automatic webhooks and pull request previews.
+
+1. [Fork this repository](https://github.com/Arboff/meshelf/fork). A GitHub App can only see repositories of your own account.
+2. Once per Coolify server: open **Sources > New source > GitHub App**, give it a name, choose **Register with GitHub**, then **Install repositories** and pick your fork. Coolify's guide has [every step with pictures](https://coolify.io/docs/applications/sources/github/app).
+3. In your project, choose **+ New**, then **Git Repository (with GitHub App)**, and select your GitHub App, your `meshelf` fork and the `main` branch.
+4. Choose **Docker Compose** as the way to build it, and set:
+
+   | Field | Value |
+   | --- | --- |
+   | Base Directory | `/` |
+   | Docker Compose Location | `/docker-compose.coolify.yml` |
+
+5. Save, open **Environment Variables** and fill in `SITE_PASSWORD`. Add a different `PRIVATE_PASSWORD` if you want private models. Set both to **Not available during build**: only the running app needs them.
+6. Set your domain on the service as `https://models.example.com:3865`. The `:3865` only tells Coolify which port the container listens on; visitors open `https://models.example.com`.
+7. Press **Deploy**.
+
+From now on, every push to `main` deploys itself. To get a new version of Meshelf, press **Sync fork** on your fork in GitHub.
+
+If you turn on pull request previews, give them their own passwords. Each preview gets its own empty library, so your models are not in it.
+
+**Without a fork:** choose **Public Repository** in step 3 and enter `https://github.com/Arboff/meshelf`. The other steps are the same, but you press **Redeploy** yourself to update.
+
+### Paste a compose file
+
+There is nothing to upload and no repository to connect.
 
 1. In your project, choose **+ New**, then **Docker Compose Empty**.
 2. Paste this and save:
@@ -84,6 +124,7 @@ You only paste a compose file. There is nothing to upload and no repository to c
          - PRIVATE_PASSWORD=${PRIVATE_PASSWORD:-}
          - MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-512}
          - TRUST_PROXY=${TRUST_PROXY:-1}
+         - PUBLIC_URL=${PUBLIC_URL:-}
        volumes:
          - meshelf-data:/data
        restart: unless-stopped
@@ -93,10 +134,8 @@ You only paste a compose file. There is nothing to upload and no repository to c
    ```
 
 3. Open **Environment Variables** and fill in `SITE_PASSWORD`. Add a different `PRIVATE_PASSWORD` if you want private models.
-4. Coolify gives the service an address by itself. To use your own domain, set it on the service as `https://models.example.com:3865`. The `:3865` only tells Coolify which port the container listens on; visitors open `https://models.example.com`.
+4. Coolify gives the service an address by itself. To use your own domain, set it on the service as `https://models.example.com:3865`.
 5. Press **Deploy**.
-
-Your models are in the `meshelf-data` volume and stay there when you redeploy.
 
 ## Install with Docker Compose
 
@@ -116,6 +155,7 @@ Works on Linux, macOS, Windows, a NAS, Portainer or Dockge. It uses the ready-ma
          PRIVATE_PASSWORD: ${PRIVATE_PASSWORD:-}
          MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-512}
          TRUST_PROXY: ${TRUST_PROXY:-0}
+         PUBLIC_URL: ${PUBLIC_URL:-}
        volumes:
          - ./data:/data
        restart: unless-stopped
@@ -177,6 +217,7 @@ On a phone, use **Add to Home screen** in the browser menu to keep it next to yo
 | `PRIVATE_PASSWORD` | empty | Shows private models. Must differ from the one above. Empty turns private models off. |
 | `MAX_UPLOAD_MB` | `512` | Largest file you can upload, in megabytes. |
 | `TRUST_PROXY` | `0` | How many reverse proxies stand in front: `1` behind Coolify, Traefik, Caddy or Nginx, `0` when you open the port directly. |
+| `PUBLIC_URL` | empty | The address people outside your home use, for example `https://models.example.com`. Shared links start with it. Empty uses the address you have open in the browser. |
 
 After a change, run `docker compose up -d` again, or redeploy in Coolify.
 
@@ -189,15 +230,57 @@ docker compose pull
 docker compose up -d
 ```
 
-In Coolify, pull the latest image and redeploy. Your models are kept.
+In Coolify, sync your fork if you connected GitHub, or pull the latest image and redeploy if you pasted the compose file. Your models are kept.
 
 ## Back up and move
 
 Everything is in the `/data` folder: one folder per model, with the original STL untouched. Copy that folder, or use **Settings > Download everything as a ZIP** in the app. To move to a new server, copy `data` and `.env` across and start the container there.
 
+## Folders
+
+Press **New folder** in the library. Folders can go inside folders, and models you add while a folder is open land in it.
+
+- **Move one model:** drag it onto a folder, or choose the folder under **Details**.
+- **Move several:** press **Select**, tick them, then **Move**. This works on a phone too.
+- **Move a folder:** drag it onto another one, or open it and press the move button next to its name.
+
+Deleting a folder never deletes models. What was in it moves one level up. Searching inside a folder looks through everything below it, and the ZIP backup has the same folders.
+
+## Share a model with a link
+
+Open a model, press the link button at the top, then **Create link**. Anyone with the link can view that model in 3D, measure it and download the STL, without a password. They cannot change anything, and they don't see your notes, tags, attached files or other models.
+
+**Stop sharing** ends the link at once. So does turning on **Private** or moving the model to the trash. Choose **Shared** in the library to see everything you have shared.
+
+### Who can open the link
+
+| You open Meshelf at | The link works |
+| --- | --- |
+| `http://localhost:3865` | Only on that computer |
+| `http://192.168.1.20:3865` or `http://nas.local:3865` | Only on your home network |
+| `https://models.example.com` | Anywhere |
+
+Meshelf warns you when a link will not work outside your home. To make links work anywhere, give it an address that the internet can reach:
+
+- **Coolify:** set a domain on the service. Nothing else is needed.
+- **Cloudflare Tunnel:** point a hostname at `http://localhost:3865`. No open ports on your router.
+- **Reverse proxy** (Caddy, Traefik, Nginx Proxy Manager): point your domain at port 3865 and forward ports 80 and 443 on your router to the proxy.
+- **Port forwarding only:** forward a port on your router to 3865 and use your public IP address. This works, but it is not encrypted, so prefer one of the others.
+
+Then set it in `.env`, so links use that address even when you open Meshelf from home:
+
+```ini
+PUBLIC_URL=https://models.example.com
+TRUST_PROXY=1
+```
+
+With a VPN such as Tailscale, links work for the people on that VPN.
+
 ## Private models
 
 Turn on **Private** for a model and it disappears from the library, search and tags until someone enters the second password. Private models lock again after an hour without use.
+
+Private models cannot be shared with a link. The names of folders stay visible, so don't put anything secret in a folder name.
 
 They are hidden by the site, not encrypted: anyone who can open the data folder on the server can read them.
 
@@ -224,12 +307,14 @@ STL, both binary and ASCII. You can attach other files, such as DWG or STEP, to 
 No. The app and its fonts are served from your own container, and the 3D work happens in your browser.
 
 **Can several people use it?**
-Yes, everyone signs in with the same site password. There are no separate user accounts.
+Yes, everyone signs in with the same site password. There are no separate user accounts. To show someone a single model, [share a link](#share-a-model-with-a-link) instead.
 
 **How large can a model be?**
 Uploads are limited by `MAX_UPLOAD_MB`. A one-million-triangle STL (48 MB) opens in a couple of seconds on a desktop computer.
 
 ## Support the project
+
+Built by [Nikola Arbov](https://github.com/Arboff).
 
 ⭐ **[Star Meshelf on GitHub](https://github.com/Arboff/meshelf)** if it is useful to you. Found a bug or missing something? [Open an issue](https://github.com/Arboff/meshelf/issues).
 

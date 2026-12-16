@@ -1,6 +1,6 @@
 {
   "name": "meshelf",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Self-hosted library and 3D viewer for STL models, with measuring and filament and resin estimates",
   "repository": "github:Arboff/meshelf",
   "private": true,

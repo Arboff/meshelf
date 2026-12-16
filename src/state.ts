@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { DEFAULT_SETTINGS } from '../shared/defaults.ts';
-import type { Model, ModelPatch, Session, Settings, Unit } from '../shared/types.ts';
+import type { Folder, Model, ModelPatch, Session, Settings, Unit } from '../shared/types.ts';
 import { api, ApiError, whenSignedOut } from './api.ts';
 import { queueThumb } from './thumbs.ts';
 
@@ -17,19 +17,21 @@ export interface Upload {
 export interface UploadOptions {
   units: Unit;
   private: boolean;
+  folder: string | null;
   tags: string[];
 }
 
 interface State {
   session: Session | null;
   models: Model[] | null;
+  folders: Folder[];
   settings: Settings;
   uploads: Upload[];
   toast: { text: string; action?: { label: string; run: () => void } } | null;
   bootError: string | null;
 }
 
-let state: State = { session: null, models: null, settings: DEFAULT_SETTINGS, uploads: [], toast: null, bootError: null };
+let state: State = { session: null, models: null, folders: [], settings: DEFAULT_SETTINGS, uploads: [], toast: null, bootError: null };
 const listeners = new Set<() => void>();
 
 function set(patch: Partial<State>) {
@@ -62,8 +64,8 @@ export const complain = (error: unknown) => toast(error instanceof Error ? error
 async function enter(session: Session) {
   set({ session, bootError: null });
   if (!session.signedIn) return;
-  const [settings, models] = await Promise.all([api.settings(), api.models()]);
-  set({ settings, models });
+  const [settings, folders, models] = await Promise.all([api.settings(), api.folders(), api.models()]);
+  set({ settings, folders, models });
   for (const model of models) if (!model.thumb && !model.deletedAt) queueThumb(model);
 }
 
@@ -78,7 +80,7 @@ export async function boot() {
 export const login = async (password: string) => enter(await api.login(password));
 
 const signedOut = () =>
-  set({ session: { signedIn: false, privateEnabled: false, privateUnlocked: false, maxUpload: 0 }, models: null, uploads: [] });
+  set({ session: { signedIn: false, privateEnabled: false, privateUnlocked: false, maxUpload: 0, publicUrl: '' }, models: null, folders: [], uploads: [] });
 whenSignedOut(signedOut);
 
 export async function logout() {
@@ -138,10 +140,10 @@ export function putModel(model: Model) {
 
 const pending = new Map<string, number>();
 
-/** Shows the change at once and puts the old value back if the server refuses it. */
-export async function patchModel(id: string, patch: ModelPatch) {
+/** Shows the change at once and puts the old value back if the server refuses it. Tells whether it was saved. */
+export async function patchModel(id: string, patch: ModelPatch): Promise<boolean> {
   const before = state.models?.find((m) => m.id === id);
-  if (!before) return;
+  if (!before) return false;
   putModel({ ...before, ...patch });
   pending.set(id, (pending.get(id) ?? 0) + 1);
   const settle = () => {
@@ -157,11 +159,28 @@ export async function patchModel(id: string, patch: ModelPatch) {
       const now = state.models?.find((m) => m.id === id);
       if (now) putModel({ ...saved, thumb: Math.max(saved.thumb, now.thumb) });
     }
+    return true;
   } catch (error) {
     settle();
     const undo = Object.fromEntries(Object.keys(patch).map((key) => [key, before[key as keyof Model]]));
     const now = state.models?.find((m) => m.id === id);
     if (now) putModel({ ...now, ...undo });
+    complain(error);
+    return false;
+  }
+}
+
+export async function trashModels(models: Model[]) {
+  if (models.length === 1) return trashModel(models[0]);
+  try {
+    for (const model of models) putModel(await api.trash(model.id));
+    toast(`${models.length} models moved to the trash.`, {
+      label: 'Undo',
+      run: () => void (async () => {
+        for (const model of models) putModel(await api.restore(model.id));
+      })().catch(complain),
+    });
+  } catch (error) {
     complain(error);
   }
 }
@@ -188,6 +207,51 @@ export async function destroyModels(models: Model[]) {
   for (const model of models) {
     await api.destroy(model.id);
     set({ models: state.models?.filter((m) => m.id !== model.id) ?? null });
+  }
+}
+
+// --- Folders ---------------------------------------------------------------------
+
+export async function addFolder(name: string, parent: string | null) {
+  const folder = await api.addFolder(name, parent);
+  set({ folders: [...state.folders, folder] });
+  return folder;
+}
+
+export async function editFolder(id: string, patch: Partial<Omit<Folder, 'id'>>) {
+  const folder = await api.editFolder(id, patch);
+  set({ folders: state.folders.map((f) => (f.id === id ? folder : f)) });
+}
+
+/** The server does the same: what was in the folder moves one level up. */
+export async function removeFolder({ id, parent }: Folder) {
+  await api.removeFolder(id);
+  set({
+    folders: state.folders.filter((f) => f.id !== id).map((f) => (f.parent === id ? { ...f, parent } : f)),
+    models: state.models?.map((m) => (m.folder === id ? { ...m, folder: parent } : m)) ?? null,
+  });
+}
+
+/** Moves models, folders or both, and offers to put them back. */
+export async function moveInto(target: string | null, { models = [], folders = [] }: { models?: Model[]; folders?: Folder[] }) {
+  const movedModels = models.filter((m) => m.folder !== target);
+  const movedFolders = folders.filter((f) => f.parent !== target && f.id !== target);
+  const count = movedModels.length + movedFolders.length;
+  if (!count) return;
+  try {
+    for (const folder of movedFolders) await editFolder(folder.id, { parent: target });
+    for (const model of movedModels) if (!(await patchModel(model.id, { folder: target }))) return;
+    const what = count > 1 ? `${count} models` : `“${[...movedModels, ...movedFolders][0].name}”`;
+    const where = target ? `to “${state.folders.find((f) => f.id === target)?.name}”` : 'out of its folder';
+    toast(`${what} moved ${count > 1 && !target ? 'out of their folders' : where}.`, {
+      label: 'Undo',
+      run: () => void (async () => {
+        for (const folder of movedFolders) await editFolder(folder.id, { parent: folder.parent });
+        for (const model of movedModels) await patchModel(model.id, { folder: model.folder });
+      })().catch(complain),
+    });
+  } catch (error) {
+    complain(error);
   }
 }
 

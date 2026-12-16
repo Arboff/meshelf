@@ -5,7 +5,7 @@ import { changeSettings, useApp } from '../state.ts';
 import type { DisplayUnit } from '../viewer/format.ts';
 import { detailsOf, labelOf, valueOf } from '../viewer/measure.ts';
 import { Switch } from './controls.tsx';
-import { TOOL_ICONS } from './ModelPage.tsx';
+import { TOOL_ICONS } from './stage.tsx';
 
 export function MeasurePanel({ model, unit, selected, onSelect, onRemove, onClear }: {
   model: Model;

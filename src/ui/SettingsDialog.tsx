@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { changeSettings, complain, logout, useApp } from '../state.ts';
 import { getTheme, setTheme, type Theme } from '../theme.ts';
 import { Dialog, Segments } from './controls.tsx';
+import { Credit } from './Credit.tsx';
 
 const CURRENCIES = ['€', '$', '£', 'лв', 'ден', 'дин', 'zł', 'Kč', 'kr', 'CHF', '₺', '₴', '¥', '₹'];
 
@@ -52,7 +53,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
           {session.privateEnabled && !session.privateUnlocked && ' Private models are only included while they are unlocked.'}
         </small>
       </div>
-      <div className="dialog-actions">
+      <div className="dialog-actions spread">
+        <Credit />
         <button type="button" className="button" onClick={() => logout().catch(complain)}>
           <LogOut /> Sign out
         </button>

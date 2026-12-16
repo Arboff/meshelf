@@ -6,4 +6,5 @@ data
 .git
 .claude
 *.md
+docker-compose*.yml
 docs

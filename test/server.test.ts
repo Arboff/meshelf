@@ -62,7 +62,7 @@ test('nothing is readable without the password', async () => {
   }
   assert.equal((await call('POST', '/api/models?filename=a.stl', { body: binaryStl(box(1, 1, 1)) })).status, 401);
   assert.equal((await call('POST', '/api/private/unlock', { body: { password: 'vault-pass' } })).status, 401);
-  assert.deepEqual((await call('GET', '/api/session')).json(), { signedIn: false, privateEnabled: false, privateUnlocked: false, maxUpload: MAX });
+  assert.deepEqual((await call('GET', '/api/session')).json(), { signedIn: false, privateEnabled: false, privateUnlocked: false, maxUpload: MAX, publicUrl: '' });
   const forged = `meshelf_session=abc.${Date.now() + 1e9}.AAAA`;
   assert.equal((await call('GET', '/api/models', { cookie: forged })).status, 401);
 });
@@ -210,6 +210,96 @@ test('unlocking needs the second password and locking hides models again', async
   assert.equal(await visible(), 1);
   await call('POST', '/api/private/lock', { cookie });
   assert.equal(await visible(), 0);
+});
+
+const addBox = async (cookie: string, name: string, size: number, query = '') =>
+  (await call('POST', `/api/models?filename=${name}.stl${query}`, { cookie, body: binaryStl(box(size, size + 1, size + 2)) })).json();
+
+test('folders hold models and other folders, and deleting one never deletes a model', async () => {
+  const cookie = await signIn('site-pass');
+  const make = (name: unknown, parent: unknown = null) => call('POST', '/api/folders', { cookie, body: { name, parent } });
+  const machines = (await make('  Machines ')).json();
+  assert.equal(machines.name, 'Machines');
+  const printer = (await make('Printer', machines.id)).json();
+  assert.equal((await make('machines')).status, 409);
+  assert.equal((await make('Printer')).status, 201, 'the same name is fine in another place');
+  assert.equal((await make(' ')).status, 400);
+  assert.equal((await make('Lost', 'nowhere')).status, 404);
+
+  const model = await addBox(cookie, 'foldered', 31, `&folder=${printer.id}`);
+  assert.equal(model.folder, printer.id);
+  assert.equal((await call('PATCH', `/api/models/${model.id}`, { cookie, body: { folder: 'nowhere' } })).status, 404);
+
+  assert.equal((await call('PATCH', `/api/folders/${printer.id}`, { cookie, body: { name: 'Ender' } })).json().name, 'Ender');
+  const move = (id: string, parent: unknown) => call('PATCH', `/api/folders/${id}`, { cookie, body: { parent } });
+  assert.equal((await move(machines.id, printer.id)).status, 409, 'not into a folder of its own');
+  assert.equal((await move(machines.id, machines.id)).status, 409);
+  assert.equal((await move(machines.id, 'nowhere')).status, 404);
+  assert.equal((await move(printer.id, null)).json().parent, null);
+  assert.equal((await move(printer.id, machines.id)).json().parent, machines.id);
+  assert.equal((await call('DELETE', `/api/folders/${machines.id}`, { cookie })).status, 204);
+  const left = (await call('GET', '/api/folders', { cookie })).json();
+  assert.equal(left.find((f: { id: string }) => f.id === printer.id).parent, null);
+
+  const again = new Store(path.join(root, 'data'), MAX);
+  await again.open();
+  assert.deepEqual(again.folderPath(model.folder), ['Ender'], 'folders survive a restart');
+
+  await call('DELETE', `/api/folders/${printer.id}`, { cookie });
+  assert.equal((await call('GET', `/api/models/${model.id}`, { cookie })).json().folder, null);
+  assert.equal((await call('GET', '/api/folders')).status, 401);
+});
+
+test('a shared link opens one model for reading, and nothing else', async () => {
+  const cookie = await signIn('vault-pass');
+  const model = await addBox(cookie, 'shared', 41);
+  await call('PATCH', `/api/models/${model.id}`, { cookie, body: { notes: 'secret supplier', tags: ['client x'] } });
+  assert.equal((await call('POST', `/api/models/${model.id}/share`)).status, 401);
+  const { share } = (await call('POST', `/api/models/${model.id}/share`, { cookie })).json();
+  assert.ok(share.token.length >= 32);
+  assert.equal((await call('POST', `/api/models/${model.id}/share`, { cookie })).json().share.token, share.token, 'sharing twice keeps the link');
+
+  const url = `/api/shared/${share.token}`;
+  const seen = await call('GET', url);
+  assert.equal(seen.status, 200);
+  assert.equal(seen.json().model.name, 'shared');
+  assert.doesNotMatch(seen.raw.toString(), /supplier|client x|pricePer|attachments/);
+  assert.ok(!seen.raw.toString().includes(model.id), 'the link does not reveal the id');
+  assert.deepEqual((await call('GET', `${url}/file`)).raw, Buffer.from(binaryStl(box(41, 42, 43))));
+  for (const [method, path] of [['GET', `/api/models/${model.id}`], ['GET', '/api/models'], ['GET', '/api/settings'], ['DELETE', url], ['PATCH', url], ['GET', '/api/shared']]) {
+    assert.equal((await call(method, path)).status, 401, `${method} ${path}`);
+  }
+  assert.equal((await call('GET', `${url}x`)).status, 404);
+  assert.equal((await call('GET', '/api/shared/undefined')).status, 404);
+
+  await call('DELETE', `/api/models/${model.id}`, { cookie });
+  assert.equal((await call('GET', `${url}/file`)).status, 404, 'not from the trash');
+  await call('POST', `/api/models/${model.id}/restore`, { cookie });
+  assert.equal((await call('GET', url)).status, 200);
+
+  await call('PATCH', `/api/models/${model.id}`, { cookie, body: { private: true } });
+  assert.equal((await call('GET', url)).status, 404, 'making it private ends the link');
+  assert.equal((await call('POST', `/api/models/${model.id}/share`, { cookie })).status, 409);
+  await call('PATCH', `/api/models/${model.id}`, { cookie, body: { private: false } });
+  assert.equal((await call('GET', url)).status, 404, 'and the old link stays dead');
+
+  const second = (await call('POST', `/api/models/${model.id}/share`, { cookie })).json().share.token;
+  assert.notEqual(second, share.token);
+  assert.equal((await call('DELETE', `/api/models/${model.id}/share`, { cookie })).json().share, null);
+  assert.equal((await call('GET', `/api/shared/${second}`)).status, 404);
+});
+
+test('a library saved by the first version opens unchanged', async () => {
+  const { mkdir, readFile } = await import('node:fs/promises');
+  const id = '00000000-0000-4000-8000-000000000001';
+  const dir = path.join(root, 'old', 'models', id);
+  await mkdir(dir, { recursive: true });
+  const meta = { id, name: 'Old one', private: false, deletedAt: null, createdAt: '2026-12-16T00:00:00.000Z', tags: ['a'] };
+  await writeFile(path.join(dir, 'meta.json'), JSON.stringify(meta));
+  const old = new Store(path.join(root, 'old'), MAX);
+  await old.open();
+  assert.deepEqual(old.list(false), [{ ...meta, folder: null, share: null }]);
+  assert.equal(await readFile(path.join(dir, 'meta.json'), 'utf8'), JSON.stringify(meta));
 });
 
 test('without PRIVATE_PASSWORD the feature is off and an empty password opens nothing', async () => {

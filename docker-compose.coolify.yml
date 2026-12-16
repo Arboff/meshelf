@@ -1,0 +1,21 @@
+# For Coolify with a Git source (GitHub App or public repository): it builds Meshelf from this repository.
+# In Coolify, choose Docker Compose and set "Docker Compose Location" to /docker-compose.coolify.yml.
+# The passwords are set in Coolify under Environment Variables, not in this file.
+services:
+  meshelf:
+    build: .
+    environment:
+      # Gives the service an address and tells Coolify's proxy which port it listens on.
+      - SERVICE_URL_MESHELF_3865
+      - SITE_PASSWORD=${SITE_PASSWORD:?}
+      - PRIVATE_PASSWORD=${PRIVATE_PASSWORD:-}
+      - MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-512}
+      - TRUST_PROXY=${TRUST_PROXY:-1}
+      - PUBLIC_URL=${PUBLIC_URL:-}
+    volumes:
+      # Keeps your models when Coolify replaces the container.
+      - meshelf-data:/data
+    restart: unless-stopped
+
+volumes:
+  meshelf-data:

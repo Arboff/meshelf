@@ -85,6 +85,18 @@ function print(v: unknown): PrintSettings {
   };
 }
 
+export function folderName(v: unknown): string {
+  const name = text(v, 80, 'The folder name').trim().replace(/\s+/g, ' ');
+  return name || bad('The folder name');
+}
+
+export const folderId = (v: unknown): string | null => (v === null || v === undefined || v === '' ? null : text(v, 36, 'The folder'));
+
+export function folderPatch(body: unknown): { name?: string; parent?: string | null } {
+  const { name, parent } = object(body);
+  return { ...(name === undefined ? {} : { name: folderName(name) }), ...(parent === undefined ? {} : { parent: folderId(parent) }) };
+}
+
 const color = (v: unknown) => (typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v) ? v : bad('The colour'));
 
 export function modelPatch(body: unknown): ModelPatch {
@@ -95,6 +107,7 @@ export function modelPatch(body: unknown): ModelPatch {
     patch.name = name || bad('The name');
   }
   if ('private' in body) patch.private = bool(body.private, 'The private setting');
+  if ('folder' in body) patch.folder = folderId(body.folder);
   if ('tags' in body) patch.tags = tags(body.tags);
   if ('notes' in body) patch.notes = text(body.notes, 20_000, 'The note');
   if ('units' in body) patch.units = unit(body.units);
@@ -113,6 +126,8 @@ export function modelPatch(body: unknown): ModelPatch {
   }
   return patch;
 }
+
+export const object = (body: unknown) => (isObject(body) ? body : bad('The request'));
 
 export function settings(body: unknown): Settings {
   if (!isObject(body) || !isObject(body.look)) return bad('The settings');

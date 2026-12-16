@@ -5,24 +5,26 @@ import { link } from '../router.ts';
 import { addFiles, changeSettings, clearUploads, removeUpload, sendAll, sendUpload, useApp, type Upload } from '../state.ts';
 import { bytes } from '../viewer/format.ts';
 import { Dialog, Switch, TagEditor } from './controls.tsx';
+import { FolderSelect } from './folders.tsx';
 
 export const UNIT_NAMES: Record<Unit, string> = { mm: 'Millimetres', cm: 'Centimetres', m: 'Metres', in: 'Inches', ft: 'Feet' };
 
 /** Phones often refuse to show .stl files when a page asks for that type, so there any file can be picked. */
 const ACCEPT = matchMedia('(pointer: coarse)').matches ? undefined : '.stl,.dwg,.dxf,.step,.stp,.f3d,.ipt,.iam,.sldprt,.3dm,.3mf,.obj';
 
-export function UploadDialog({ loose, onLoose, onClose }: { loose: File[]; onLoose: (files: File[]) => void; onClose: () => void }) {
+export function UploadDialog({ folder: current, loose, onLoose, onClose }: { folder: string | null; loose: File[]; onLoose: (files: File[]) => void; onClose: () => void }) {
   const uploads = useApp((s) => s.uploads);
   const unit = useApp((s) => s.settings.uploadUnit);
   const session = useApp((s) => s.session)!;
   const models = useApp((s) => s.models)!;
   const [tags, setTags] = useState<string[]>([]);
+  const [folder, setFolder] = useState(current);
   const [isPrivate, setPrivate] = useState(false);
   const input = useRef<HTMLInputElement>(null);
 
   const waiting = uploads.filter((u) => u.status === 'waiting').length;
   const sending = uploads.some((u) => u.status === 'sending');
-  const options = { units: unit, private: isPrivate && session.privateUnlocked, tags };
+  const options = { units: unit, private: isPrivate && session.privateUnlocked, folder, tags };
   const close = () => {
     if (!sending) clearUploads();
     onLoose([]);
@@ -80,6 +82,7 @@ export function UploadDialog({ loose, onLoose, onClose }: { loose: File[]; onLoo
             </select>
             <small>STL files do not store their unit. You can change it later.</small>
           </div>
+          <FolderSelect value={folder} onChange={setFolder} />
           <TagEditor
             label={waiting > 1 ? 'Tags for all of them' : 'Tags'}
             tags={tags}

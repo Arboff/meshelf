@@ -2,7 +2,8 @@
 FROM --platform=$BUILDPLATFORM node:24-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+# Some hosts set NODE_ENV=production while building, which would leave out the build tools.
+RUN npm ci --include=dev
 COPY . .
 RUN npm run typecheck && npm run build && npm prune --omit=dev
 

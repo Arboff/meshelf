@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { login } from '../state.ts';
+import { Credit } from './Credit.tsx';
 
 export function Login() {
   const [password, setPassword] = useState('');
@@ -41,6 +42,7 @@ export function Login() {
           Open my models
         </button>
       </form>
+      <Credit />
     </main>
   );
 }

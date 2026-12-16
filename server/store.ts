@@ -7,7 +7,7 @@ import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { DEFAULT_COLOR, DEFAULT_SETTINGS } from '../shared/defaults.ts';
 import { sniffStl, StatsBuilder } from '../shared/stl.ts';
-import type { Attachment, Model, ModelPatch, Settings, StlStats, Unit } from '../shared/types.ts';
+import type { Attachment, Folder, Model, ModelPatch, Settings, StlStats, Unit } from '../shared/types.ts';
 
 export class UserError extends Error {
   status: number;
@@ -35,6 +35,7 @@ export class Store {
   private root: string;
   private maxBytes: number;
   settings: Settings = DEFAULT_SETTINGS;
+  folders: Folder[] = [];
 
   constructor(root: string, maxBytes: number) {
     this.root = root;
@@ -62,11 +63,18 @@ export class Store {
     await mkdir(path.join(this.root, 'models'), { recursive: true });
     await rm(this.incoming, { recursive: true, force: true });
     await mkdir(this.incoming, { recursive: true });
+    try {
+      this.folders = JSON.parse(await readFile(path.join(this.root, 'folders.json'), 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.warn('folders.json could not be read; every model is shown at the top.');
+    }
     for (const entry of await readdir(path.join(this.root, 'models'), { withFileTypes: true })) {
       if (!entry.isDirectory() || !ID.test(entry.name)) continue;
       try {
         const model = JSON.parse(await readFile(path.join(this.dir(entry.name), 'meta.json'), 'utf8')) as Model;
-        this.models.set(entry.name, { ...model, id: entry.name });
+        // Models saved by the first version have no folder or share yet.
+        const folder = this.folders.some((f) => f.id === model.folder) ? model.folder : null;
+        this.models.set(entry.name, { ...model, id: entry.name, folder, share: model.share ?? null });
       } catch (error) {
         console.warn(`Skipped ${entry.name}: its meta.json could not be read (${(error as Error).message}).`);
       }
@@ -108,10 +116,89 @@ export class Store {
     return model;
   }
 
+  /** Trashed and private models stop answering to their link, as does a link that was withdrawn. */
+  shared(token: string): Model {
+    const model = [...this.models.values()].find((m) => m.share?.token === token);
+    if (!model || model.deletedAt || model.private) throw new UserError(404, 'This link does not work any more.');
+    return model;
+  }
+
+  share(id: string) {
+    return this.change(id, (model) => {
+      if (model.private) throw new UserError(409, 'Private models cannot be shared. Turn off Private first.');
+      if (model.deletedAt) throw new UserError(409, 'Restore the model before sharing it.');
+      return { ...model, share: model.share ?? { token: randomBytes(24).toString('base64url'), createdAt: new Date().toISOString() } };
+    }, false);
+  }
+
+  unshare(id: string) {
+    return this.change(id, (model) => ({ ...model, share: null }), false);
+  }
+
+  private folder(id: string): Folder {
+    const folder = this.folders.find((f) => f.id === id);
+    if (!folder) throw new UserError(404, 'That folder does not exist any more.');
+    return folder;
+  }
+
+  /** Folder names from the top down, for example ["Machines", "Printer"]. */
+  folderPath(id: string | null): string[] {
+    const names: string[] = [];
+    for (let at = this.folders.find((f) => f.id === id); at && names.length < 100; at = this.folders.find((f) => f.id === at!.parent)) {
+      names.unshift(at.name);
+    }
+    return names;
+  }
+
+  private async saveFolders(next: Folder[]) {
+    await writeAtomic(path.join(this.root, 'folders.json'), JSON.stringify(next, null, 2));
+    this.folders = next;
+  }
+
+  private refuseTwin(name: string, parent: string | null, except?: string) {
+    const twin = this.folders.some((f) => f.parent === parent && f.id !== except && f.name.toLowerCase() === name.toLowerCase());
+    if (twin) throw new UserError(409, `There is already a folder called “${name}” here.`);
+  }
+
+  addFolder(name: string, parent: string | null): Promise<Folder> {
+    return this.exclusive('folders', async () => {
+      if (parent) this.folder(parent);
+      if (this.folders.length >= 2000) throw new UserError(409, 'There are too many folders.');
+      this.refuseTwin(name, parent);
+      const folder: Folder = { id: randomUUID(), name, parent };
+      await this.saveFolders([...this.folders, folder]);
+      return folder;
+    });
+  }
+
+  editFolder(id: string, patch: Partial<Omit<Folder, 'id'>>): Promise<Folder> {
+    return this.exclusive('folders', async () => {
+      const folder = { ...this.folder(id), ...patch };
+      for (let at = folder.parent; at; at = this.folder(at).parent) {
+        if (at === id) throw new UserError(409, 'A folder cannot be moved into itself.');
+      }
+      this.refuseTwin(folder.name, folder.parent, id);
+      await this.saveFolders(this.folders.map((f) => (f.id === id ? folder : f)));
+      return folder;
+    });
+  }
+
+  /** Removes only the folder. Whatever was in it moves one level up, so deleting a folder never loses a model. */
+  removeFolder(id: string): Promise<void> {
+    return this.exclusive('folders', async () => {
+      const { parent } = this.folder(id);
+      for (const model of [...this.models.values()]) {
+        if (model.folder === id) await this.change(model.id, (m) => ({ ...m, folder: parent }), false);
+      }
+      await this.saveFolders(this.folders.filter((f) => f.id !== id).map((f) => (f.parent === id ? { ...f, parent } : f)));
+    });
+  }
+
   async add(
     body: Readable,
-    options: { fileName: string; units: Unit; private: boolean; allowDuplicate: boolean; seesPrivate: boolean },
+    options: { fileName: string; units: Unit; private: boolean; folder: string | null; allowDuplicate: boolean; seesPrivate: boolean },
   ): Promise<Model> {
+    if (options.folder) this.folder(options.folder);
     const temp = path.join(this.incoming, randomUUID());
     try {
       const { size, sha256 } = await this.receive(body, temp);
@@ -135,6 +222,9 @@ export class Store {
         updatedAt: now,
         deletedAt: null,
         private: options.private,
+        // The folder may have been deleted while the file was on its way.
+        folder: this.folders.some((f) => f.id === options.folder) ? options.folder : null,
+        share: null,
         tags: [],
         notes: '',
         units: options.units,
@@ -172,7 +262,10 @@ export class Store {
   }
 
   patch(id: string, patch: ModelPatch): Promise<Model> {
-    return this.change(id, (model) => ({ ...model, ...patch }));
+    if (patch.folder) this.folder(patch.folder);
+    // Moving a model to another folder is not a change to the model itself.
+    const touch = Object.keys(patch).some((key) => key !== 'folder');
+    return this.change(id, (model) => ({ ...model, ...patch, share: patch.private ? null : model.share }), touch);
   }
 
   trash(id: string) {

@@ -23,6 +23,8 @@ if (sitePassword === privatePassword) stop('SITE_PASSWORD and PRIVATE_PASSWORD a
 if (!Number.isFinite(maxBytes) || maxBytes <= 0) stop('MAX_UPLOAD_MB must be a number of megabytes, for example 512.');
 if (!Number.isInteger(proxies) || proxies < 0) stop('TRUST_PROXY must be the number of proxies in front of the site: 0 for none, 1 for one.');
 
+const publicUrl = readPublicUrl(process.env.PUBLIC_URL?.trim() ?? '');
+
 await mkdir(dataDir, { recursive: true });
 await dropRoot(dataDir);
 
@@ -37,7 +39,7 @@ if (!auth.privateEnabled && store.privateCount > 0) {
   console.warn(`${store.privateCount} private model(s) stay hidden until PRIVATE_PASSWORD is set in .env.`);
 }
 
-const app = buildApp({ store, auth, maxBytes, proxies, dist: path.join(here, '..', 'dist') });
+const app = buildApp({ store, auth, maxBytes, proxies, publicUrl, dist: path.join(here, '..', 'dist') });
 await app.listen({ port, host: '0.0.0.0' });
 console.log(`Meshelf is ready on http://localhost:${port} (${store.list(true).length} models)`);
 
@@ -46,6 +48,17 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     setTimeout(() => process.exit(0), 5000).unref();
     app.close().then(() => process.exit(0));
   });
+}
+
+/** Accepts "models.example.com" as well as a full address; links are built from what this returns. */
+function readPublicUrl(value: string): string {
+  if (!value) return '';
+  const full = /^https?:\/\//i.test(value) ? value : `https://${value}`;
+  const url = URL.canParse(full) ? new URL(full) : null;
+  if (!url || url.pathname !== '/' || url.search || url.hash || url.username) {
+    return stop('PUBLIC_URL must be the address of the site, for example https://models.example.com.');
+  }
+  return url.origin;
 }
 
 /**

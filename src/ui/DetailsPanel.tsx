@@ -8,6 +8,7 @@ import { solidVolume } from '../viewer/estimate.ts';
 import { amount, bytes, size } from '../viewer/format.ts';
 import type { Samples } from '../viewer/mesh-core.ts';
 import { SavedText, Switch, TagEditor } from './controls.tsx';
+import { FolderSelect } from './folders.tsx';
 import { UnlockDialog } from './UnlockDialog.tsx';
 import { UNIT_NAMES } from './UploadDialog.tsx';
 
@@ -56,12 +57,13 @@ export function DetailsPanel({ model, openEdges, samples, laying, ready, onLay, 
   return (
     <>
       <SavedText label="Name" required value={model.name} onSave={(name) => save({ name })} />
+      <FolderSelect value={model.folder} onChange={(folder) => save({ folder })} />
       <TagEditor tags={model.tags} known={[...new Set(models.flatMap((m) => m.tags))].sort()} onChange={(tags) => save({ tags })} />
       <SavedText label="Notes" multiline value={model.notes} placeholder="Screws, tolerances, what it fits" onSave={(notes) => save({ notes })} />
       {session.privateEnabled && (
         <Switch
           label="Private"
-          hint="Hidden until the private password is entered."
+          hint={model.share ? 'Hidden until the private password is entered. Turning it on ends the shared link.' : 'Hidden until the private password is entered.'}
           value={model.private}
           onChange={(value) => (value && !session.privateUnlocked ? setUnlocking(true) : save({ private: value }))}
         />

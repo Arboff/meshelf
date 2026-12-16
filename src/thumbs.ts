@@ -41,7 +41,7 @@ async function run() {
         viewer = new Viewer(host);
         viewer.setLook(LOOK, 'mm', 0.2);
         viewer.setPlacement(model);
-        await viewer.load(file ? await file.arrayBuffer() : await api.file(id, model.size), false);
+        await viewer.load(file ? await file.arrayBuffer() : await api.download(api.fileUrl(id), model.size), false);
         const image = await viewer.snapshot({ scale: 1.25, transparent: true, type: 'image/webp', overlay: false });
         const { thumb } = await api.saveThumb(id, image);
         const now = getState().models?.find((m) => m.id === id);

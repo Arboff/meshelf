@@ -59,6 +59,13 @@ export interface Attachment {
   addedAt: string;
 }
 
+export interface Folder {
+  id: string;
+  name: string;
+  /** The folder this one is in, or null at the top. */
+  parent: string | null;
+}
+
 export interface Model {
   id: string;
   name: string;
@@ -69,6 +76,9 @@ export interface Model {
   updatedAt: string;
   deletedAt: string | null;
   private: boolean;
+  folder: string | null;
+  /** Whoever has this token can view the model without a password. */
+  share: { token: string; createdAt: string } | null;
   tags: string[];
   notes: string;
   units: Unit;
@@ -84,8 +94,15 @@ export interface Model {
 }
 
 export type ModelPatch = Partial<
-  Pick<Model, 'name' | 'private' | 'tags' | 'notes' | 'units' | 'color' | 'orientation' | 'print' | 'measurements'>
+  Pick<Model, 'name' | 'private' | 'folder' | 'tags' | 'notes' | 'units' | 'color' | 'orientation' | 'print' | 'measurements'>
 >;
+
+/** What a shared link shows: the model itself, and nothing about the rest of the library. */
+export interface SharedModel {
+  model: Pick<Model, 'name' | 'fileName' | 'size' | 'units' | 'color' | 'orientation' | 'stats' | 'measurements'>;
+  look: LookSettings;
+  displayUnit: Settings['displayUnit'];
+}
 
 export interface Session {
   signedIn: boolean;
@@ -93,6 +110,8 @@ export interface Session {
   privateUnlocked: boolean;
   /** Largest accepted file, in bytes. */
   maxUpload: number;
+  /** The address to put in shared links, when one is set in .env. */
+  publicUrl: string;
 }
 
 export interface LookSettings {

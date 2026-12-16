@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
 import yazl from 'yazl';
-import type { Model } from '../shared/types.ts';
+import type { Model, SharedModel } from '../shared/types.ts';
 import { Auth, SESSION_DAYS } from './auth.ts';
 import { exists, Store, tooLarge, UserError } from './store.ts';
 import * as validate from './validate.ts';
@@ -21,8 +21,8 @@ declare module 'fastify' {
   }
 }
 
-export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; dist: string; proxies?: number }): FastifyInstance {
-  const { store, auth, maxBytes, dist, proxies } = options;
+export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; dist: string; proxies?: number; publicUrl?: string }): FastifyInstance {
+  const { store, auth, maxBytes, dist, proxies, publicUrl = '' } = options;
   // Behind a proxy every visitor seems to come from the proxy; this finds the real address for the sign-in limit.
   const app = Fastify({ bodyLimit: 2 * 1024 * 1024, requestTimeout: 0, trustProxy: proxies ? (_address, hop) => hop < proxies : false });
 
@@ -52,7 +52,9 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
     request.sid = auth.verify(request.cookies[COOKIE]);
     const passive = url === '/api/session' && !request.url.includes('active=1');
     request.seesPrivate = request.sid !== null && auth.isUnlocked(request.sid, !passive);
-    const open = url === '/api/login' || url === '/api/session' || url === '/api/health';
+    // A shared link is its own key: it opens one model, for reading only.
+    const byLink = url.startsWith('/api/shared/') && request.method === 'GET';
+    const open = url === '/api/login' || url === '/api/session' || url === '/api/health' || byLink;
     if (!open && !request.sid) throw new UserError(401, 'Sign in to continue.');
   });
 
@@ -73,6 +75,7 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
     privateEnabled: request.sid !== null && auth.privateEnabled,
     privateUnlocked: request.seesPrivate,
     maxUpload: maxBytes,
+    publicUrl: request.sid === null ? '' : publicUrl,
   });
 
   const tryPassword = (request: FastifyRequest, reply: FastifyReply, accept: (password: string) => boolean) => {
@@ -129,6 +132,28 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
   app.get('/api/settings', async () => store.settings);
   app.put('/api/settings', async (request) => store.saveSettings(validate.settings(request.body)));
 
+  app.get('/api/folders', async () => store.folders);
+  app.post('/api/folders', async (request, reply) => {
+    const body = validate.object(request.body);
+    reply.code(201);
+    return store.addFolder(validate.folderName(body.name), validate.folderId(body.parent));
+  });
+  app.patch<{ Params: { id: string } }>('/api/folders/:id', async (request) =>
+    store.editFolder(request.params.id, validate.folderPatch(request.body)),
+  );
+  app.delete<{ Params: { id: string } }>('/api/folders/:id', async (request, reply) => {
+    await store.removeFolder(request.params.id);
+    return reply.code(204).send();
+  });
+
+  type Token = { Params: { token: string } };
+  app.get<Token>('/api/shared/:token', async (request): Promise<SharedModel> => {
+    const { name, fileName, size, units, color, orientation, stats, measurements } = store.shared(request.params.token);
+    const { look, displayUnit } = store.settings;
+    return { model: { name, fileName, size, units, color, orientation, stats, measurements }, look, displayUnit };
+  });
+  app.get<Token>('/api/shared/:token/file', async (request, reply) => sendStl(store.shared(request.params.token), request, reply));
+
   app.get('/api/models', async (request) => store.list(request.seesPrivate));
 
   type Id = { Params: { id: string } };
@@ -145,6 +170,7 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
       fileName: query.filename || 'model.stl',
       units: validate.unit(query.units ?? 'mm'),
       private: isPrivate,
+      folder: validate.folderId(query.folder),
       allowDuplicate: query.duplicate === '1',
       seesPrivate: request.seesPrivate,
     });
@@ -171,14 +197,17 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
 
   app.post<Id>('/api/models/:id/restore', async (request) => store.restore(find(request).id));
 
-  app.get<Id>('/api/models/:id/file', async (request, reply) => {
-    const model = find(request);
+  app.post<Id>('/api/models/:id/share', async (request) => store.share(find(request).id));
+  app.delete<Id>('/api/models/:id/share', async (request) => store.unshare(find(request).id));
+
+  const sendStl = (model: Model, request: FastifyRequest, reply: FastifyReply) => {
     const etag = `"${model.sha256}"`;
     reply.headers({ ETag: etag, 'Cache-Control': model.private ? 'no-store' : 'private, no-cache' });
     if (!model.private && request.headers['if-none-match'] === etag) return reply.code(304).send();
     reply.headers({ 'Content-Type': 'model/stl', 'Content-Length': model.size, 'Content-Disposition': attachment(model.fileName) });
     return reply.send(createReadStream(store.stlPath(model.id)));
-  });
+  };
+  app.get<Id>('/api/models/:id/file', async (request, reply) => sendStl(find(request), request, reply));
 
   app.get<Id>('/api/models/:id/thumb', async (request, reply) => {
     const model = find(request);
@@ -231,8 +260,9 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
     const models = store.list(request.seesPrivate);
     const zip = new yazl.ZipFile();
     const used = new Set<string>();
+    const safe = (name: string) => name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').replace(/^[. ]+|[. ]+$/g, '') || 'Model';
     for (const model of models) {
-      let folder = `${model.deletedAt ? 'Trash/' : ''}${model.name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').replace(/^[. ]+|[. ]+$/g, '') || 'Model'}`;
+      let folder = [...(model.deletedAt ? ['Trash'] : []), ...store.folderPath(model.folder).map(safe), safe(model.name)].join('/');
       if (used.has(folder.toLowerCase())) folder += ` (${model.id.slice(0, 8)})`;
       used.add(folder.toLowerCase());
       const mtime = new Date(model.createdAt);
@@ -240,6 +270,7 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
       for (const a of model.attachments) zip.addFile(store.attachmentPath(model.id, a.name), `${folder}/source/${a.name}`, { mtime });
     }
     zip.addBuffer(Buffer.from(JSON.stringify(models, null, 2)), 'library.json');
+    zip.addBuffer(Buffer.from(JSON.stringify(store.folders, null, 2)), 'folders.json');
     zip.on('error', (error) => (zip.outputStream as unknown as Readable).destroy(error as Error));
     zip.end();
     const day = new Date().toISOString().slice(0, 10);

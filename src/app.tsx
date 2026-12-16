@@ -1,12 +1,20 @@
 import { useEffect, useState } from 'react';
 import { usePath } from './router.ts';
+import { folderInUrl } from './folders.ts';
 import { addFiles, boot, hideToast, useApp, watchSession } from './state.ts';
 import { Library } from './ui/Library.tsx';
 import { Login } from './ui/Login.tsx';
 import { ModelPage } from './ui/ModelPage.tsx';
+import { SharedPage } from './ui/SharedPage.tsx';
 import { UploadDialog } from './ui/UploadDialog.tsx';
 
+/** A shared link opens without signing in, so it never asks who is there. */
 export function App() {
+  const token = /^\/s\/([\w-]+)\/?$/.exec(usePath())?.[1];
+  return token ? <SharedPage token={token} /> : <Site />;
+}
+
+function Site() {
   const session = useApp((s) => s.session);
   const models = useApp((s) => s.models);
   const bootError = useApp((s) => s.bootError);
@@ -74,8 +82,8 @@ export function App() {
   const id = /^\/model\/([0-9a-f-]{36})$/.exec(path)?.[1];
   return (
     <>
-      {id ? <ModelPage id={id} /> : <Library onUpload={() => setUploading(true)} />}
-      {uploading && <UploadDialog loose={loose} onLoose={setLoose} onClose={() => setUploading(false)} />}
+      {id ? <ModelPage id={id} /> : <Library folderId={folderInUrl(path)} onUpload={() => setUploading(true)} />}
+      {uploading && <UploadDialog folder={folderInUrl(path) ?? models.find((m) => m.id === id)?.folder ?? null} loose={loose} onLoose={setLoose} onClose={() => setUploading(false)} />}
       {dragging && <div className="drop-veil">Drop to add</div>}
       <Toast />
     </>
