@@ -1,0 +1,17 @@
+name: meshelf
+
+services:
+  meshelf:
+    build: .
+    image: arboff/meshelf:latest
+    container_name: meshelf
+    ports:
+      - "3865:3865"
+    env_file: .env
+    volumes:
+      # Your models live in this folder on your computer, not inside the container.
+      - ./data:/data
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true

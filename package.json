@@ -1,0 +1,39 @@
+{
+  "name": "meshelf",
+  "version": "1.0.0",
+  "description": "Self-hosted library and 3D viewer for STL models, with measuring and filament and resin estimates",
+  "repository": "github:Arboff/meshelf",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:server": "node --env-file=.env --watch server/index.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "vite build",
+    "start": "node server/index.ts",
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.1.5",
+    "@fastify/static": "^11.0.0",
+    "fastify": "^5.12.10",
+    "yazl": "^3.3.1"
+  },
+  "devDependencies": {
+    "@fontsource-variable/sofia-sans": "^5.3.1",
+    "@fontsource-variable/sofia-sans-extra-condensed": "^5.3.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@types/three": "^0.187.0",
+    "@types/yazl": "^3.3.1",
+    "@vitejs/plugin-react": "^6.3.1",
+    "lucide-react": "^1.93.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "three": "^0.187.0",
+    "three-mesh-bvh": "^0.10.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4"
+  }
+}
