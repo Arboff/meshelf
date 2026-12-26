@@ -296,19 +296,19 @@ progress::-moz-progress-bar {
   text-underline-offset: 3px;
 }
 /* Width, depth and height, each in mm and in percent */
-.sizes {
+:is(.sizes, .turns) {
   grid-template-columns: 1fr auto;
   align-items: center;
 }
-.sizes > :not(:first-child, .quiet-button) {
+:is(.sizes, .turns) > :not(:first-child, .quiet-button) {
   grid-column: 1 / -1;
 }
-.sizes > .quiet-button {
+:is(.sizes, .turns) > .quiet-button {
   margin: -6px -8px -6px 0;
   background: none;
   color: var(--ink);
 }
-.sizes fieldset {
+:is(.sizes, .turns) fieldset {
   display: grid;
   gap: 8px;
 }
@@ -318,15 +318,43 @@ progress::-moz-progress-bar {
   align-items: center;
   gap: 8px;
 }
-.size-row .number {
+.turn-row {
+  display: grid;
+  grid-template-columns: 68px 1fr auto auto;
+  align-items: center;
+  gap: 8px;
+}
+.turn-row > span:first-child {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+/* The colour of the ring that turns it */
+.turn-row i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+.turn-row .button {
+  min-width: 44px;
+  justify-content: center;
+}
+:is(.size-row, .turn-row) .number {
   position: relative;
 }
-.size-row .number > span:first-child {
+:is(.size-row, .turn-row) .number > span:first-child {
   position: absolute;
   width: 1px;
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
+}
+.turns > small {
+  color: var(--soft);
+  line-height: 1.35;
+}
+.turns > .quiet-button[aria-pressed='true'] {
+  background: var(--pick);
 }
 /* A text box with the button that acts on it */
 .naming {
@@ -1277,6 +1305,13 @@ progress::-moz-progress-bar {
 .stage-overlay {
   pointer-events: none;
 }
+/* Tools on top of the stage that leave the model itself within reach. */
+.stage.over {
+  pointer-events: none;
+}
+.stage.over > * {
+  pointer-events: auto;
+}
 /* The library picture holds the place until the model itself is drawn. */
 .stage-picture {
   position: absolute;
@@ -1734,6 +1769,10 @@ progress::-moz-progress-bar {
 .views button:hover {
   background: var(--pick);
 }
+.views button[aria-pressed='true'] {
+  background: var(--mat);
+  color: var(--on-mat);
+}
 .views svg {
   width: 18px;
   height: 18px;
@@ -1950,6 +1989,74 @@ progress::-moz-progress-bar {
   font-size: 15px;
 }
 
+.cut-between {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+  color: var(--soft);
+  font-size: 15px;
+}
+.part-number {
+  display: grid;
+  place-items: center;
+  flex: none;
+  min-width: 24px;
+  height: 24px;
+  padding-inline: 5px;
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 1px rgb(12 34 30 / 0.18);
+  font-style: normal;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+}
+.cut-editor {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  padding: 2px 0 16px;
+}
+.cut-editor > :is(.slider, .segments) {
+  width: 100%;
+}
+.parts {
+  display: grid;
+  gap: 8px;
+  font-size: 15px;
+}
+.parts li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.parts b {
+  margin-left: auto;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.whole-size {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--soft);
+  font-size: 15px;
+  line-height: 1.3;
+}
+.whole-size b {
+  color: var(--ink);
+  white-space: nowrap;
+}
+.whole-size .button {
+  flex: none;
+  color: var(--ink);
+}
+.peg-gap {
+  display: grid;
+  gap: 8px;
+}
+
 .swatches > div {
   display: flex;
   flex-wrap: wrap;
@@ -2077,6 +2184,9 @@ progress::-moz-progress-bar {
   .panel[aria-label='Measure'] {
     height: 27dvh;
   }
+  .panel[aria-label='Split'] {
+    height: 36dvh;
+  }
   .panel-foot {
     bottom: -24px;
     margin: 0 -16px -24px;
@@ -2134,7 +2244,7 @@ progress::-moz-progress-bar {
     grid-template: 'head tabs' auto 'stage stage' minmax(0, 1fr) / minmax(0, 1fr) 320px;
   }
   .panel,
-  .panel[aria-label='Measure'] {
+  .panel:is([aria-label='Measure'], [aria-label='Split']) {
     height: auto;
     border-left: 1px solid var(--line);
   }

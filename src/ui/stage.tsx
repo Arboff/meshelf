@@ -1,4 +1,4 @@
-import { BrickWall, Circle, Maximize, Ruler, TriangleRight, X, type LucideIcon } from 'lucide-react';
+import { BrickWall, Circle, Grid3x3, Maximize, Ruler, TriangleRight, X, type LucideIcon } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { MM_PER, type Measurement, type Unit } from '../../shared/types.ts';
 import type { DisplayUnit } from '../viewer/format.ts';
@@ -127,7 +127,7 @@ const VIEWS: { id: ViewName; back: ViewName; label: string; other: string }[] = 
 ];
 
 /** Pressing a view twice looks from the opposite side. */
-export function ViewButtons({ viewer }: { viewer: React.RefObject<Viewer | null> }) {
+export function ViewButtons({ viewer, wire, onWire }: { viewer: React.RefObject<Viewer | null>; wire: boolean; onWire: (on: boolean) => void }) {
   const [flipped, setFlipped] = useState<ViewName | null>(null);
   const [last, setLast] = useState<ViewName | null>(null);
   return (
@@ -162,6 +162,9 @@ export function ViewButtons({ viewer }: { viewer: React.RefObject<Viewer | null>
       })}
       <button type="button" aria-label="Fit the model in view" title="Fit (F)" onClick={() => viewer.current?.fit()}>
         <Maximize />
+      </button>
+      <button type="button" aria-label="Wireframe" aria-pressed={wire} title="Wireframe (W)" onClick={() => onWire(!wire)}>
+        <Grid3x3 />
       </button>
     </div>
   );

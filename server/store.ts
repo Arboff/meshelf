@@ -1,21 +1,18 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { freemem } from 'node:os';
 import path from 'node:path';
 import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { Worker } from 'node:worker_threads';
 import { completePrint, DEFAULT_COLOR, DEFAULT_SETTINGS } from '../shared/defaults.ts';
-import { ORIGINAL, scaleMeasurements } from '../shared/scale.ts';
+import { ORIGINAL, scaleMeasurements, scaleSplit } from '../shared/scale.ts';
 import { StatsBuilder } from '../shared/stl.ts';
 import type { Attachment, Folder, Model, ModelPatch, Settings, StlStats, Unit, Vec3 } from '../shared/types.ts';
 import { tooLarge, UserError } from './errors.ts';
+import { Packer } from './packer.ts';
 import { readTriangles } from './stl.ts';
 
 const ID = /^[0-9a-f-]{36}$/;
-/** Memory for preparing a model: so much for each triangle, and for running at all. */
-const PACK_TRIANGLE = 115, PACK_BASE = 24 * 1024 * 1024;
 
 /**
  * Everything lives in plain files: one folder per model holding the untouched STL,
@@ -68,10 +65,10 @@ export class Store {
       if (!entry.isDirectory() || !ID.test(entry.name)) continue;
       try {
         const model = JSON.parse(await readFile(path.join(this.dir(entry.name), 'meta.json'), 'utf8')) as Model;
-        // Models saved by the first version have no folder or share yet.
+        // Models saved by earlier versions do not have all of these yet.
         const folder = this.folders.some((f) => f.id === model.folder) ? model.folder : null;
         const print = model.print ? completePrint(model.print) : null;
-        this.models.set(entry.name, { ...model, id: entry.name, folder, print, share: model.share ?? null, scale: model.scale ?? ORIGINAL });
+        this.models.set(entry.name, { ...model, id: entry.name, folder, print, share: model.share ?? null, scale: model.scale ?? ORIGINAL, split: model.split ?? null });
       } catch (error) {
         console.warn(`Skipped ${entry.name}: its meta.json could not be read (${(error as Error).message}).`);
       }
@@ -231,6 +228,7 @@ export class Store {
         stats,
         print: null,
         measurements: [],
+        split: null,
         attachments: [],
         thumb: 0,
       };
@@ -261,31 +259,16 @@ export class Store {
     return { size, sha256: hash.digest('hex') };
   }
 
-  private packing: Promise<unknown> = Promise.resolve();
-  private packs = new Map<string, Promise<string | null>>();
+  private packer = new Packer();
 
   /**
    * The compact copy of a model for the viewer, made once and kept. Null when there is not enough
-   * memory to make it, and the browser has to read the STL itself.
+   * memory to make it, and the browser has to read the STL itself. `waiting` is for one that is being opened.
    */
-  mesh(model: Model): Promise<string | null> {
-    const running = this.packs.get(model.id);
-    if (running) return running;
-    const to = this.meshPath(model.id);
-    const work = (async () => {
-      if (await exists(to)) return to;
-      // One at a time: several large models at once could fill the memory.
-      const turn = this.packing.catch(() => {}).then(async () => {
-        if (PACK_BASE + model.stats.triangles * PACK_TRIANGLE > spareMemory()) return null;
-        await pack(this.stlPath(model.id), to);
-        return to;
-      });
-      this.packing = turn;
-      return turn;
-    })();
-    this.packs.set(model.id, work);
-    work.catch(() => {}).finally(() => this.packs.delete(model.id));
-    return work;
+  async mesh({ id, stats: { triangles } }: Model, waiting = false): Promise<string | null> {
+    const to = this.meshPath(id);
+    if (await exists(to)) return to;
+    return this.packer.pack({ id, triangles, from: this.stlPath(id), to }, waiting);
   }
 
   /** Makes the copies that are missing, such as those of models saved before there were any. */
@@ -306,6 +289,7 @@ export class Store {
         const by = patch.scale.map((s, k) => s / model.scale[k]) as Vec3;
         next.stats = await analyzeStl(this.stlPath(id), model.size, patch.scale);
         next.measurements = scaleMeasurements(next.measurements, by);
+        next.split = scaleSplit(next.split, by);
       }
       return next;
     }, touch);
@@ -406,20 +390,6 @@ export function safeFileName(input: string): string {
   return clean.slice(0, 150 - ext.length) + ext;
 }
 
-/** What can still be used without the system ending the server, also when its container has a limit. */
-function spareMemory() {
-  const limit = process.constrainedMemory();
-  return limit > 0 ? Math.min(freemem(), limit - process.memoryUsage.rss()) : freemem();
-}
-
-function pack(from: string, to: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL('./pack.worker.ts', import.meta.url), { workerData: { from, to } });
-    worker.once('error', reject);
-    worker.once('exit', (code) => (code === 0 ? resolve() : reject(new Error('The model could not be prepared.'))));
-  });
-}
-
 export async function analyzeStl(file: string, size: number, [sx, sy, sz]: Vec3 = ORIGINAL): Promise<StlStats> {
   const stats = new StatsBuilder();
   for await (const c of readTriangles(file, size)) {
@@ -435,20 +405,37 @@ export async function analyzeStl(file: string, size: number, [sx, sy, sz]: Vec3 
   return stats.finish();
 }
 
-/** Writes a model at its saved size as a binary STL, a piece at a time so large files never fill the memory. */
-export async function* scaledStl(file: string, model: Pick<Model, 'size' | 'scale' | 'stats'>): AsyncGenerator<Buffer> {
+/** What to multiply a point with to resize and then turn it, row by row. */
+function adjustment(scale: Vec3, [x, y, z, w]: Model['orientation']) {
+  const turn = [
+    1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+    2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+    2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y),
+  ];
+  // Quarter turns come out exact, so that flat sides stay flat.
+  return turn.map((v, i) => (Math.abs(v - Math.round(v)) < 1e-9 ? Math.round(v) : v) * scale[i % 3]);
+}
+
+/** Writes a model at its saved size and rotation as a binary STL, a piece at a time so large files never fill the memory. */
+export async function* adjustedStl(file: string, model: Pick<Model, 'size' | 'scale' | 'stats' | 'orientation'>): AsyncGenerator<Buffer> {
   const { scale, stats, size } = model;
+  const m = adjustment(scale, model.orientation);
   const head = Buffer.alloc(84);
-  head.write(`Resized in Meshelf: ${scale.map((s) => `${+(s * 100).toFixed(2)}%`).join(' x ')}`.slice(0, 79), 'latin1');
+  head.write(`Set in Meshelf: ${scale.map((s) => `${+(s * 100).toFixed(2)}%`).join(' x ')}`.slice(0, 79), 'latin1');
   head.writeUInt32LE(stats.triangles, 80);
   yield head;
   for await (const corners of readTriangles(file, size)) {
     const out = Buffer.alloc((corners.length / 9) * 50);
+    const p = new Float32Array(9);
     let at = 0;
     for (let i = 0; i < corners.length; i += 9) {
-      const p = new Float32Array(9);
       let sum = 0;
-      for (let k = 0; k < 9; k++) sum += p[k] = corners[i + k] * scale[k % 3];
+      for (let k = 0; k < 9; k += 3) {
+        const x = corners[i + k], y = corners[i + k + 1], z = corners[i + k + 2];
+        sum += p[k] = m[0] * x + m[1] * y + m[2] * z;
+        sum += p[k + 1] = m[3] * x + m[4] * y + m[5] * z;
+        sum += p[k + 2] = m[6] * x + m[7] * y + m[8] * z;
+      }
       if (!Number.isFinite(sum)) continue;
       const ux = p[3] - p[0], uy = p[4] - p[1], uz = p[5] - p[2], vx = p[6] - p[0], vy = p[7] - p[1], vz = p[8] - p[2];
       const n = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];

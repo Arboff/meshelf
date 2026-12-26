@@ -102,7 +102,7 @@ export const api = {
   removeFolder: async (id: string) => void (await request('DELETE', `/api/folders/${id}`)),
 
   fileUrl: (id: string) => `${model(id)}/file`,
-  resizedUrl: (id: string) => `${model(id)}/file?size=saved`,
+  savedUrl: (id: string) => `${model(id)}/file?size=saved`,
   sharedFileUrl: (token: string) => `${shared(token)}/file`,
   mesh: (m: Pick<Model, 'id' | 'sha256'>) => ({ mesh: `${model(m.id)}/mesh?v=${m.sha256.slice(0, 16)}`, file: `${model(m.id)}/file` }),
   sharedMesh: (token: string, sha256: string) => ({ mesh: `${shared(token)}/mesh?v=${sha256.slice(0, 16)}`, file: `${shared(token)}/file` }),

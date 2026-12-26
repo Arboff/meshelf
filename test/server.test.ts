@@ -8,6 +8,7 @@ import type { Model } from '../shared/types.ts';
 import { gunzipSync } from 'node:zlib';
 import { buildApp } from '../server/app.ts';
 import { centred, unpackMesh } from '../shared/mesh.ts';
+import { Packer } from '../server/packer.ts';
 import { parseStl } from '../shared/stl.ts';
 import { Auth } from '../server/auth.ts';
 import { safeFileName, Store } from '../server/store.ts';
@@ -366,6 +367,62 @@ test('text STLs can be resized too', async () => {
   assert.deepEqual(corners, parseStl(binaryStl(box(7, 8, 9)).buffer).map((v) => v / 2));
 });
 
+test('a saved rotation comes along in the download, together with the size', async () => {
+  const cookie = await signIn('site-pass');
+  const file = binaryStl(box(9, 19, 29, [4, 5, 6]));
+  const { id } = (await upload(cookie, 'turn.stl', file)).json<Model>();
+  const get = async (url: string) => {
+    const { raw, headers } = await call('GET', url, { cookie });
+    return { corners: parseStl(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.length) as ArrayBuffer), name: String(headers['content-disposition']), raw };
+  };
+  const drawn = parseStl(file.buffer);
+  assert.deepEqual(new Uint8Array((await get(`/api/models/${id}/file?size=saved`)).raw), file, 'untouched while it lies as it was drawn');
+
+  // A quarter turn around X: what pointed up now points to the front.
+  const half = Math.SQRT1_2;
+  await call('PATCH', `/api/models/${id}`, { cookie, body: { orientation: [half, 0, 0, half] } });
+  const turned = await get(`/api/models/${id}/file?size=saved`);
+  assert.match(turned.name, /turn \(rotated\)\.stl/);
+  assert.deepEqual([...turned.corners], [...drawn].map((_, i, a) => (i % 3 === 0 ? a[i] : i % 3 === 1 ? -a[i + 1] + 0 : a[i - 1])));
+  await call('PATCH', `/api/models/${id}`, { cookie, body: { scale: [1, 1, 2] } });
+  const both = await get(`/api/models/${id}/file?size=saved`);
+  assert.match(both.name, /turn \(resized\)\.stl/);
+  assert.deepEqual([...both.corners], [...drawn].map((_, i, a) => (i % 3 === 0 ? a[i] : i % 3 === 1 ? -2 * a[i + 1] + 0 : a[i - 1])), 'resized first, then turned');
+  assert.deepEqual(new Uint8Array((await get(`/api/models/${id}/file`)).raw), file, 'the uploaded file stays as it was');
+});
+
+test('cuts are saved with the model, follow its size and stay out of shared links', async () => {
+  const cookie = await signIn('site-pass');
+  const { id } = (await upload(cookie, 'cuts.stl', binaryStl(box(11, 21, 31)))).json<Model>();
+  const save = (split: unknown) => call('PATCH', `/api/models/${id}`, { cookie, body: { split } });
+  const cut = { id: 'one', at: [1, 2, 3], normal: [0, 0, 2], whole: true, peg: 'down', other: 'dropped' };
+  assert.deepEqual((await save({ pegs: true, gap: 0.2, cuts: [cut] })).json<Model>().split, {
+    pegs: true, gap: 0.2, cuts: [{ id: 'one', at: [1, 2, 3], normal: [0, 0, 1], whole: true, peg: 'down' }],
+  });
+  const large = (await call('PATCH', `/api/models/${id}`, { cookie, body: { scale: [2, 2, 2] } })).json<Model>();
+  assert.deepEqual(large.split!.cuts[0].at, [2, 4, 6]);
+  assert.equal(large.split!.gap, 0.2);
+  const { token } = (await call('POST', `/api/models/${id}/share`, { cookie })).json().share;
+  assert.equal('split' in (await call('GET', `/api/shared/${token}`)).json().model, false);
+  for (const wrong of [5, {}, { pegs: true, gap: 9, cuts: [] }, { pegs: true, gap: 0.2, cuts: [{ ...cut, normal: [0, 0, 0] }] }, { pegs: true, gap: 0.2, cuts: [{ ...cut, at: [1, 2] }] }, { pegs: true, gap: 0.2, cuts: Array(201).fill(cut) }]) {
+    assert.equal((await save(wrong)).status, 400, JSON.stringify(wrong)?.slice(0, 60));
+  }
+  assert.equal((await save(null)).json<Model>().split, null);
+});
+
+test('a model that is being opened is prepared before the ones that can wait', async () => {
+  const dir = path.join(root, 'queue');
+  await (await import('node:fs/promises')).mkdir(dir, { recursive: true });
+  const from = path.join(dir, 'a.stl');
+  await writeFile(from, binaryStl(box(3, 4, 5)));
+  const packer = new Packer();
+  const order: string[] = [];
+  const add = (id: string, waiting: boolean, source = from) =>
+    packer.pack({ id, triangles: 12, from: source, to: path.join(dir, id) }, waiting).then((file) => order.push(file ? id : 'none'), () => order.push(`${id} failed`));
+  await Promise.all([add('first', false), add('second', false), add('broken', false, path.join(dir, 'missing.stl')), add('last', false), add('opened', true), add('last', true)]);
+  assert.deepEqual(order, ['first', 'last', 'last', 'opened', 'second', 'broken failed']);
+});
+
 test('every answer names the version, so an open tab notices an update', async () => {
   const before = (await call('GET', '/api/health')).headers['x-meshelf-version'];
   assert.match(String(before), /^[0-9a-f]{12}$/);
@@ -385,7 +442,7 @@ test('a library saved by the first version opens unchanged', async () => {
   await writeFile(path.join(dir, 'meta.json'), JSON.stringify(meta));
   const old = new Store(path.join(root, 'old'), MAX);
   await old.open();
-  assert.deepEqual(old.list(false), [{ ...meta, print: completePrint(meta.print), folder: null, share: null, scale: [1, 1, 1] }]);
+  assert.deepEqual(old.list(false), [{ ...meta, print: completePrint(meta.print), folder: null, share: null, scale: [1, 1, 1], split: null }]);
   assert.equal(await readFile(path.join(dir, 'meta.json'), 'utf8'), JSON.stringify(meta));
 });
 

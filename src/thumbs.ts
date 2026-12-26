@@ -5,7 +5,8 @@ import { getState, putModel } from './state.ts';
 import { part } from './update.ts';
 
 const LOOK: LookSettings = {
-  background: 'studio',
+  // Not the studio, which turns dark with the app.
+  background: 'white',
   finish: 'satin',
   light: 'studio',
   display: 'edges',

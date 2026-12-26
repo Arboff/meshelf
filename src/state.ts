@@ -187,6 +187,13 @@ export async function resizeModel({ id, scale: before, measurements }: Model, sc
   }
 }
 
+/** Saves how a model lies on the plate. */
+export async function rotateModel({ id, orientation: before }: Model, orientation: Model['orientation']): Promise<boolean> {
+  if (!(await patchModel(id, { orientation }))) return false;
+  toast('Rotation saved.', { label: 'Undo', run: () => void patchModel(id, { orientation: before }) });
+  return true;
+}
+
 export async function trashModels(models: Model[]) {
   if (models.length === 1) return trashModel(models[0]);
   try {

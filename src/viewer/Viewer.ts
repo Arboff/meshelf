@@ -17,6 +17,7 @@ import {
   NotEqualStencilFunc,
   OrthographicCamera,
   PCFShadowMap,
+  MOUSE,
   PerspectiveCamera,
   Plane,
   PlaneGeometry,
@@ -26,6 +27,7 @@ import {
   ReplaceStencilOp,
   Scene,
   Sphere,
+  TOUCH,
   Vector3,
   WebGLRenderer,
   type Intersection,
@@ -39,9 +41,12 @@ import { MeshBVH } from 'three-mesh-bvh';
 import { MM_PER, type LookSettings, type Measurement, type Unit, type Vec3 } from '../../shared/types.ts';
 import type { MeshFile } from '../meshes.ts';
 import type { DisplayUnit } from './format.ts';
-import { BACKGROUNDS, FINISHES, hatchTexture, layerUniforms, LIGHTS, pick as choose, surfaceMaterial } from './look.ts';
+import { isDark } from '../theme.ts';
+import { backgroundOf, FINISHES, hatchTexture, layerUniforms, LIGHTS, pick as choose, surfaceMaterial } from './look.ts';
 import { finishPicture, toFile } from '../picture.ts';
+import { RING_COLORS } from './colors.ts';
 import { cropTo } from './crop.ts';
+import { Handles, type Grip } from './Handles.ts';
 import { tuple, type Tool } from './measure.ts';
 import { buildTopology, CircleFinder, circleThrough, type Samples, type Topology } from './mesh-core.ts';
 import type { WorkerReply, WorkerRequest } from './mesh.worker.ts';
@@ -82,6 +87,18 @@ export interface ViewerEvents {
   onMeasure?: (measurement: Measurement) => void;
   onLay?: (orientation: [number, number, number, number]) => void;
   onMiss?: () => void;
+  /** The model is being turned with the rings around it, and `done` once they are let go. */
+  onTurn?: (orientation: [number, number, number, number], done: boolean) => void;
+}
+
+/** Handles on the stage, and what to do when one is dragged. Both values count from where it was grabbed. */
+export interface Dragging {
+  handles: Handles;
+  /** Turns go in steps of this many degrees. */
+  step?: number;
+  onGrab(): void;
+  onDrag(move: Vector3, turn: Quaternion): void;
+  onDrop(): void;
 }
 
 interface Pick {
@@ -101,9 +118,31 @@ export interface StandIn {
   low: boolean;
 }
 
+/** A tool that lives outside the viewer and takes over what pointing at the stage does. */
+export interface Guest {
+  cursor: string;
+  /** Whether dragging draws a line. The model is then turned with the right button or two fingers. */
+  draws: boolean;
+  onTap(at: Point): void;
+  onHover(at: Point | null): void;
+  /** `to` is null when the line was given up. */
+  onLine(from: Point, to: Point | null, done: boolean): void;
+  /** How strong the lines of a mesh should be, so that a fine one does not turn into a solid colour. */
+  mesh?(strength: number): void;
+  /** Draws on top of the picture. Not used for pictures that are saved. */
+  paint(ctx: CanvasRenderingContext2D): void;
+}
+
 const FOV = 30;
 const TAN = Math.tan((FOV * Math.PI) / 360);
 const LOUPE = { size: 132, zoom: 2.6, gap: 46 };
+/** The average over a few thousand edges spread over the whole model. */
+function typicalEdge(p: Float32Array) {
+  const step = Math.max(1, Math.floor(p.length / 9 / 4000)) * 9;
+  let sum = 0, count = 0;
+  for (let i = 0; i < p.length; i += step, count++) sum += Math.hypot(p[i + 3] - p[i], p[i + 4] - p[i + 1], p[i + 5] - p[i + 2]);
+  return count ? sum / count : 0;
+}
 const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
 
@@ -130,6 +169,8 @@ export class Viewer {
   private root = new Group();
   private body: Mesh | null = null;
   private wire: Mesh | null = null;
+  /** About how long the edges of the triangles are, as in the file. */
+  private edge = 0;
   /** Fills in depth before a see-through finish is drawn, so hidden inner faces do not show up at random. */
   private veil: Mesh | null = null;
   private lines: LineSegments2 | null = null;
@@ -159,6 +200,11 @@ export class Viewer {
   private bounds: { min: Vector3; max: Vector3 } | null = null;
   /** Shown instead of the model, such as a simulation of how it is printed. */
   private standIn: StandIn | null = null;
+  private guest: Guest | null = null;
+  private dragging: Dragging | null = null;
+  /** The handle that is being dragged. */
+  private grip: Grip | null = null;
+  private rings: Handles | null = null;
   /** The angle the model was seen from before something took its place. */
   private before: Vector3 | null = null;
   private radius = 50;
@@ -186,7 +232,7 @@ export class Viewer {
   private motion = 0;
   private aimed = 0;
   private disposed = false;
-  private press: { id: number; x: number; y: number; moved: boolean; timer: number } | null = null;
+  private press: { id: number; x: number; y: number; moved: boolean; given: boolean; timer: number } | null = null;
   private waiting = new Map<string, { resolve: (s: Samples) => void; reject: (e: Error) => void; promise: Promise<Samples> }>();
 
   constructor(host: HTMLElement, events: ViewerEvents = {}) {
@@ -279,7 +325,7 @@ export class Viewer {
     return MM_PER[this.placement.units];
   }
   private get background() {
-    return choose(BACKGROUNDS, this.look?.background ?? 'studio');
+    return backgroundOf(this.look?.background ?? 'studio', isDark());
   }
 
   // --- Loading ---------------------------------------------------------------
@@ -361,6 +407,7 @@ export class Viewer {
     this.body.renderOrder = 2;
     this.wire = new Mesh(geometry, this.wireMaterial);
     this.wire.visible = false;
+    this.edge = typicalEdge(positions);
     this.veil = new Mesh(geometry, this.veilMaterial);
     this.veil.renderOrder = 1.9;
     this.root.add(this.veil, this.body, this.wire);
@@ -439,7 +486,9 @@ export class Viewer {
     this.points = [];
     this.hover = null;
     this.loupe = null;
-    this.canvas.style.cursor = '';
+    this.setGuest(null);
+    this.setRings(false);
+    this.setDragging(null);
     this.measurements = [];
     this.selected = null;
     this.section = null;
@@ -464,12 +513,17 @@ export class Viewer {
   // --- State from the interface ------------------------------------------------
 
   setPlacement(next: Placement) {
+    // While it is held by its rings, the model is ahead of what the page knows.
+    if (this.grip && this.rings) return;
     const before = this.placement;
     this.placement = next;
-    const moved = before.units !== next.units || before.orientation.some((v, i) => v !== next.orientation[i]);
-    if (moved) {
+    const turned = before.orientation.some((v, i) => v !== next.orientation[i]);
+    if (before.units !== next.units) {
       this.applyPlacement();
       if (this.bounds) this.view('iso', false);
+    } else if (turned) {
+      this.applyPlacement();
+      this.reframe();
     } else if (before.stretch?.join() !== next.stretch?.join()) {
       this.applyPlacement();
       if (this.bounds) this.fit(false);
@@ -552,6 +606,63 @@ export class Viewer {
     this.uniforms.uBed.value = Math.max((max.z - min.z) * 1e-3, 1e-6);
     this.setLights();
     this.applySection();
+    this.placeRings();
+  }
+
+  /** Shows rings around the model for turning it by hand. */
+  setRings(on: boolean) {
+    if (on === (this.rings !== null)) return;
+    if (!on) {
+      this.setDragging(null);
+      this.rings!.dispose();
+      this.rings = null;
+      return;
+    }
+    this.rings = new Handles(RING_COLORS.map((color, axis) => ({ kind: 'ring', axis: axis as Grip['axis'], color })));
+    const { root } = this;
+    const middle = new Vector3(), centre = new Vector3(), start = new Quaternion();
+    this.setDragging({
+      handles: this.rings,
+      step: 5,
+      onGrab: () => {
+        const { min, max } = this.bounds!;
+        centre.copy(min).add(max).multiplyScalar(0.5);
+        middle.copy(root.worldToLocal(centre.clone()));
+        start.copy(root.quaternion);
+      },
+      onDrag: (_, turn) => {
+        root.quaternion.copy(turn).multiply(start).normalize();
+        root.position.set(0, 0, 0);
+        root.updateMatrixWorld(true);
+        root.position.copy(centre).sub(root.localToWorld(middle.clone()));
+        root.updateMatrixWorld(true);
+        this.events.onTurn?.(root.quaternion.toArray() as Placement['orientation'], false);
+        this.refresh();
+      },
+      // Puts it back on the plate.
+      onDrop: () => {
+        const orientation = root.quaternion.toArray() as Placement['orientation'];
+        this.setPlacement({ ...this.placement, orientation });
+        this.events.onTurn?.(orientation, true);
+      },
+    });
+    this.placeRings();
+  }
+
+  private placeRings() {
+    if (!this.rings || !this.bounds) return;
+    const { min, max } = this.bounds;
+    this.rings.place(min.clone().add(max).multiplyScalar(0.5), new Quaternion(), Math.max(...max.clone().sub(min).toArray()) * 0.54);
+    this.invalidate();
+  }
+
+  setDragging(dragging: Dragging | null) {
+    if (this.dragging) this.scene.remove(this.dragging.handles.group);
+    this.dragging = dragging;
+    this.grip = null;
+    this.controls.enabled = true;
+    if (dragging) this.scene.add(dragging.handles.group);
+    this.invalidate();
   }
 
   /** What there is to look at: the model, or what stands in for it. */
@@ -594,6 +705,45 @@ export class Viewer {
     }
     this.renderer.shadowMap.needsUpdate = true;
     this.invalidate();
+  }
+
+  /** What is shown has another size now. The view follows, unless it was moved by hand. */
+  reframe() {
+    if (!this.bounds) return;
+    this.setLights();
+    if (this.fitted) this.flyTo(this.direction, true);
+    this.refresh();
+  }
+
+  /** Draws again after something in the stand-in has moved. */
+  refresh() {
+    this.renderer.shadowMap.needsUpdate = true;
+    this.invalidate();
+  }
+
+  setGuest(guest: Guest | null) {
+    this.guest = guest;
+    const draws = guest?.draws === true;
+    this.controls.mouseButtons = { LEFT: draws ? null : MOUSE.ROTATE, MIDDLE: MOUSE.DOLLY, RIGHT: draws ? MOUSE.ROTATE : MOUSE.PAN };
+    this.controls.touches = { ONE: draws ? null : TOUCH.ROTATE, TWO: draws ? TOUCH.DOLLY_ROTATE : TOUCH.DOLLY_PAN };
+    this.canvas.style.cursor = guest ? guest.cursor : this.tool ? 'crosshair' : '';
+    this.invalidate();
+  }
+
+  /** Where a point above the plate is in the picture, or null when it is behind the camera. */
+  project(point: Vec3): Point | null {
+    const v = new Vector3(...point).applyMatrix4(this.camera.matrixWorldInverse);
+    if (this.camera === this.perspective && v.z > -this.camera.near) return null;
+    v.applyMatrix4(this.camera.projectionMatrix);
+    // The picture is shifted to keep clear of the buttons, and so is the projection.
+    return { x: ((v.x + 1) / 2) * this.host.clientWidth, y: ((1 - v.y) / 2) * this.host.clientHeight };
+  }
+
+  /** The line of sight through a point of the picture. Without perspective they are all parallel. */
+  sightAt({ x, y }: Point): { from: Vec3; way: Vec3; eye: boolean } {
+    const eye = this.camera === this.perspective;
+    const { origin, direction } = this.rayAt(x, y);
+    return { from: tuple(eye ? this.camera.position : origin), way: tuple(direction), eye };
   }
 
   get clipping() {
@@ -641,13 +791,13 @@ export class Viewer {
     const lightLines = see ? dark : bright < 0.03 && display !== 'overhang';
     this.lineMaterial.color.set(lightLines ? '#ffffff' : '#0c221e');
     this.lineMaterial.opacity = lightLines ? 0.5 : 0.72;
-    this.wireMaterial.color.set(dark ? '#d5ebe4' : '#14594d');
+    this.wireMaterial.color.set(display === 'mesh' ? (bright < 0.03 ? '#ffffff' : '#0c221e') : dark ? '#d5ebe4' : '#14594d');
 
     if (this.body && this.wire && this.veil) {
       this.veil.visible = display !== 'wire' && !see && opacity < 1;
       this.body.visible = display !== 'wire';
       this.body.castShadow = !see;
-      this.wire.visible = display === 'wire';
+      this.wire.visible = display === 'wire' || display === 'mesh';
       if (this.lines) this.lines.visible = display === 'edges' || see || display === 'overhang';
     }
     this.scene.environmentIntensity = light.environment;
@@ -859,6 +1009,10 @@ export class Viewer {
     camera.updateMatrixWorld();
     // Layer lines are true to size up close; from further away they are drawn coarser so they stay visible.
     const pixel = (2 * TAN * this.viewDistance) / Math.max(this.host.clientHeight, 1);
+    this.dragging?.handles.fit(pixel);
+    const strength = Math.min(1, Math.max(0.12, (this.edge * this.mm) / pixel / 14));
+    this.wireMaterial.opacity = strength * (this.look?.display === 'mesh' ? 0.6 : 0.9);
+    this.guest?.mesh?.(strength);
     this.uniforms.uLayer.value = this.layered ? Math.max(this.layerHeight, pixel * 4.5) : 0;
     // Seen from below, the plate would hide the part.
     const above = camera === this.perspective ? camera.position.z > 0 : this.direction.z > -0.001;
@@ -876,11 +1030,13 @@ export class Viewer {
     const magnified = this.loupe ? this.renderLoupe(this.loupe, w, h) : null;
     this.renderer.render(this.scene, this.camera);
     this.drawOverlay(ctx, w, h, true);
+    this.guest?.paint(ctx);
     if (magnified && this.loupe) this.drawLoupe(ctx, magnified, this.loupe, w, h);
   }
 
   private drawOverlay(ctx: CanvasRenderingContext2D, width: number, height: number, withDraft: boolean) {
-    if (!this.bounds || !this.look || this.standIn) return null;
+    // Its size on the plate is not known while it is being turned.
+    if (!this.bounds || !this.look || this.standIn || (this.grip && this.rings)) return null;
     const active = withDraft && this.tool !== null && (this.points.length > 0 || this.hover !== null);
     const overlay = new Overlay(ctx, {
       camera: this.camera,
@@ -1023,7 +1179,10 @@ export class Viewer {
     this.camera.setViewOffset(w, h, shift.x + part.x, shift.y + part.y, part.w, part.h);
     this.prepareCamera();
     this.renderer.shadowMap.needsUpdate = true;
+    const handles = this.dragging?.handles.group;
+    if (handles) handles.visible = false;
     this.renderer.render(this.scene, this.camera);
+    if (handles) handles.visible = true;
     use();
     this.renderer.setPixelRatio(ratio);
     this.renderer.setSize(w, h, false);
@@ -1345,17 +1504,45 @@ export class Viewer {
     return event.pointerType === 'mouse' ? 11 : 20;
   }
 
+  private gripAt(at: Point, event: PointerEvent) {
+    return this.dragging?.handles.over(at, event.pointerType === 'mouse' ? 9 : 24, (p) => this.project(tuple(p))) ?? null;
+  }
+
+  private drop() {
+    if (!this.grip) return;
+    this.grip = null;
+    this.controls.enabled = true;
+    this.dragging!.handles.release();
+    this.dragging!.onDrop();
+    this.refresh();
+  }
+
   private onDown = (event: PointerEvent) => {
+    if (this.grip) return;
+    const grip = event.button === 0 && !this.press ? this.gripAt(this.at(event), event) : null;
+    if (grip) {
+      const { x, y } = this.at(event);
+      this.stopMotion();
+      this.press = { id: event.pointerId, x, y, moved: true, given: true, timer: 0 };
+      this.controls.enabled = false;
+      this.dragging!.onGrab();
+      this.dragging!.handles.grab(grip, this.rayAt(x, y));
+      this.grip = grip;
+      this.invalidate();
+      return;
+    }
     if (this.press) {
       // A second finger means zooming, not picking.
       clearTimeout(this.press.timer);
+      if (this.guest?.draws && this.press.moved) this.guest.onLine(this.press, null, true);
       this.press.moved = true;
+      this.press.given = true;
       this.endLoupe();
       return;
     }
     if (event.button !== 0) return;
     const { x, y } = this.at(event);
-    const press = { id: event.pointerId, x, y, moved: false, timer: 0 };
+    const press = { id: event.pointerId, x, y, moved: false, given: false, timer: 0 };
     this.press = press;
     if (event.pointerType === 'mouse' || !this.tool) return;
     press.timer = window.setTimeout(() => {
@@ -1371,6 +1558,12 @@ export class Viewer {
   private onMove = (event: PointerEvent) => {
     const { x, y } = this.at(event);
     const { press } = this;
+    if (this.grip) {
+      if (press?.id !== event.pointerId) return;
+      const { move, turn } = this.dragging!.handles.drag(this.rayAt(x, y), this.dragging!.step);
+      this.dragging!.onDrag(move, turn);
+      return;
+    }
     if (press && press.id === event.pointerId) {
       if (this.loupe) {
         this.loupe = { x, y };
@@ -1379,6 +1572,17 @@ export class Viewer {
         press.moved = true;
         clearTimeout(press.timer);
       }
+      if (this.guest?.draws && press.moved && !press.given) this.guest.onLine(press, { x, y }, false);
+      return;
+    }
+    if (this.dragging && event.pointerType === 'mouse' && !event.buttons) {
+      const over = this.gripAt({ x, y }, event);
+      if (this.dragging.handles.light(over)) this.invalidate();
+      this.canvas.style.cursor = over ? 'grab' : (this.guest?.cursor ?? '');
+      if (over) return;
+    }
+    if (this.guest) {
+      if (event.pointerType === 'mouse' && !event.buttons) this.guest.onHover({ x, y });
       return;
     }
     if (this.tool && event.pointerType === 'mouse' && !event.buttons) this.aim(x, y, this.reachOf(event));
@@ -1399,17 +1603,28 @@ export class Viewer {
     if (!press || press.id !== event.pointerId) return;
     clearTimeout(press.timer);
     this.press = null;
+    if (this.grip) return this.drop();
     const aiming = this.loupe !== null;
     this.endLoupe();
-    if (!this.tool || (press.moved && !aiming)) return;
     const { x, y } = this.at(event);
+    if (this.guest) {
+      if (!press.moved) this.guest.onTap({ x, y });
+      else if (this.guest.draws && !press.given) this.guest.onLine(press, { x, y }, true);
+      return;
+    }
+    if (!this.tool || (press.moved && !aiming)) return;
     cancelAnimationFrame(this.aimed);
     this.commit(x, y, this.reachOf(event));
   };
 
   private onCancel = (event: PointerEvent) => {
     if (this.press?.id !== event.pointerId) return;
+    if (this.grip) {
+      this.press = null;
+      return this.drop();
+    }
     clearTimeout(this.press.timer);
+    if (this.guest?.draws && this.press.moved && !this.press.given) this.guest.onLine(this.press, null, true);
     this.press = null;
     this.endLoupe();
   };
@@ -1424,6 +1639,7 @@ export class Viewer {
   }
 
   private onLeave = (event: PointerEvent) => {
+    if (event.pointerType === 'mouse') this.guest?.onHover(null);
     if (event.pointerType !== 'mouse' || !this.hover) return;
     cancelAnimationFrame(this.aimed);
     this.hover = null;
@@ -1433,7 +1649,7 @@ export class Viewer {
 
   /** Double-click makes that spot the centre of rotation. */
   private onDouble = (event: MouseEvent) => {
-    if (this.tool) return;
+    if (this.tool || this.guest) return;
     const { x, y } = this.at(event);
     const hit = this.surfaceAt(x, y);
     if (hit) this.place(this.direction, this.root.localToWorld(hit.point.clone()), this.viewDistance * 0.7);
@@ -1448,6 +1664,7 @@ export class Viewer {
     this.worker?.terminate();
     this.resize.disconnect();
     this.controls.dispose();
+    this.rings?.dispose();
     this.clearMesh();
     this.plate.dispose();
     this.cap.material.map?.dispose();

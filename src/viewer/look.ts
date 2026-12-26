@@ -24,6 +24,10 @@ export const BACKGROUNDS: (Choice & { from: string; to: string; dark: boolean })
   { id: 'dark', label: 'Dark', from: '#3a4246', to: '#1b2023', dark: true },
 ];
 
+/** What the studio looks like while the app is dark. */
+const NIGHT = { id: 'studio', label: 'Studio', from: '#24453d', to: '#0d221e', dark: true };
+export const backgroundOf = (id: string, night: boolean) => (night && id === 'studio' ? NIGHT : pick(BACKGROUNDS, id));
+
 export const FINISHES: (Choice & { roughness: number; metalness: number; clearcoat: number; opacity: number; layers: boolean })[] = [
   { id: 'matte', label: 'Matte', roughness: 0.95, metalness: 0, clearcoat: 0, opacity: 1, layers: false },
   { id: 'satin', label: 'Satin', roughness: 0.5, metalness: 0, clearcoat: 0, opacity: 1, layers: false },
@@ -42,6 +46,7 @@ export const LIGHTS: (Choice & { environment: number; key: number; fill: number;
 export const DISPLAYS: Choice[] = [
   { id: 'edges', label: 'With edges' },
   { id: 'solid', label: 'Solid' },
+  { id: 'mesh', label: 'With mesh' },
   { id: 'wire', label: 'Wireframe' },
   { id: 'xray', label: 'See-through' },
   { id: 'overhang', label: 'Overhangs' },

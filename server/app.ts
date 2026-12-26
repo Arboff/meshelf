@@ -9,11 +9,11 @@ import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
 import yazl from 'yazl';
-import { isOriginal } from '../shared/scale.ts';
+import { isOriginal, isUnturned } from '../shared/scale.ts';
 import type { Model, SharedModel } from '../shared/types.ts';
 import { Auth, SESSION_DAYS } from './auth.ts';
 import { tooLarge, UserError } from './errors.ts';
-import { exists, scaledStl, Store } from './store.ts';
+import { adjustedStl, exists, Store } from './store.ts';
 import * as validate from './validate.ts';
 
 const COOKIE = 'meshelf_session';
@@ -177,7 +177,7 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
   });
   app.get<Token>('/api/shared/:token/file', async (request, reply) => {
     const model = store.shared(request.params.token);
-    return isOriginal(model.scale) ? sendStl(model, request, reply) : sendResized(model, reply);
+    return asDrawn(model) ? sendStl(model, request, reply) : sendAdjusted(model, reply);
   });
   app.get<Token>('/api/shared/:token/mesh', async (request, reply) => sendMesh(store.shared(request.params.token), request, reply));
 
@@ -235,20 +235,21 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
     return reply.send(readable(store.stlPath(model.id)));
   };
   /** The model at its saved size; the uploaded file stays as it is. */
-  const sendResized = (model: Model, reply: FastifyReply) => {
-    const name = `${model.fileName.replace(/\.stl$/i, '')} (resized).stl`;
+  const asDrawn = (model: Model) => isOriginal(model.scale) && isUnturned(model.orientation);
+  const sendAdjusted = (model: Model, reply: FastifyReply) => {
+    const name = `${model.fileName.replace(/\.stl$/i, '')} (${isOriginal(model.scale) ? 'rotated' : 'resized'}).stl`;
     reply.headers({ 'Content-Type': 'model/stl', 'Content-Length': 84 + model.stats.triangles * 50, 'Content-Disposition': attachment(name) });
-    return reply.send(Readable.from(scaledStl(store.stlPath(model.id), model), { objectMode: false }));
+    return reply.send(Readable.from(adjustedStl(store.stlPath(model.id), model), { objectMode: false }));
   };
   app.get<Id>('/api/models/:id/file', async (request, reply) => {
     const model = find(request);
-    const resized = (request.query as { size?: string }).size === 'saved' && !isOriginal(model.scale);
-    return resized ? sendResized(model, reply) : sendStl(model, request, reply);
+    const adjusted = (request.query as { size?: string }).size === 'saved' && !asDrawn(model);
+    return adjusted ? sendAdjusted(model, reply) : sendStl(model, request, reply);
   });
 
   /** The compact copy the viewer loads. Its address changes with the file, so browsers may keep it for good. */
   const sendMesh = async (model: Model, request: FastifyRequest, reply: FastifyReply) => {
-    const file = await store.mesh(model);
+    const file = await store.mesh(model, true);
     if (!file || !/\bgzip\b/.test(String(request.headers['accept-encoding'] ?? ''))) return reply.code(204).send();
     const handle = await open(file, 'r');
     const size = Buffer.alloc(4);

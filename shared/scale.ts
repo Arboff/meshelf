@@ -1,10 +1,12 @@
-import type { Measurement, Vec3 } from './types.ts';
+import type { Measurement, SplitPlan, Vec3 } from './types.ts';
 
 export const MIN_SCALE = 0.001;
 export const MAX_SCALE = 1000;
 export const ORIGINAL: Vec3 = [1, 1, 1];
 
 export const isOriginal = (scale: Vec3) => scale.every((s) => s === 1);
+/** Whether a model lies the way it was drawn. */
+export const isUnturned = (turn: readonly number[]) => Math.abs(turn[3]) > 1 - 1e-12;
 export const isEven = (scale: Vec3) => Math.abs(scale[0] - scale[1]) < 1e-9 * scale[0] && Math.abs(scale[0] - scale[2]) < 1e-9 * scale[0];
 
 /**
@@ -28,4 +30,16 @@ export function scaleMeasurements(list: Measurement[], by: Vec3): Measurement[] 
     else out.push({ ...m, points: m.points.map(move) as [Vec3, Vec3, Vec3] });
   }
   return out;
+}
+
+/** Moves cuts along when a model is resized, so that they go through the same places. The gap around pegs stays as it is. */
+export function scaleSplit(plan: SplitPlan | null, by: Vec3): SplitPlan | null {
+  if (!plan) return null;
+  const cuts = plan.cuts.map((c) => {
+    // Stretching a model tilts the planes in it.
+    const n = c.normal.map((v, k) => v / by[k]) as Vec3;
+    const long = Math.hypot(...n);
+    return { ...c, at: c.at.map((v, k) => v * by[k]) as Vec3, normal: n.map((v) => v / long) as Vec3 };
+  });
+  return { ...plan, cuts };
 }

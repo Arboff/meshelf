@@ -2,7 +2,8 @@ import { ImageDown } from 'lucide-react';
 import { useState } from 'react';
 import type { LookSettings, Model } from '../../shared/types.ts';
 import { changeSettings, useApp } from '../state.ts';
-import { BACKGROUNDS, DISPLAYS, FINISHES, LIGHTS } from '../viewer/look.ts';
+import { useDark } from '../theme.ts';
+import { backgroundOf, BACKGROUNDS, DISPLAYS, FINISHES, LIGHTS } from '../viewer/look.ts';
 import type { Section } from '../viewer/Viewer.ts';
 import { Choices, ModelColor, Switch } from './controls.tsx';
 
@@ -21,6 +22,7 @@ export function LookPanel({ model, section, onSection, onSaveImage, ready }: {
   ready: boolean;
 }) {
   const look = useApp((s) => s.settings.look);
+  const dark = useDark();
   const [transparent, setTransparent] = useState(false);
   const [overlay, setOverlay] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -65,7 +67,7 @@ export function LookPanel({ model, section, onSection, onSaveImage, ready }: {
       <fieldset className="swatches wide">
         <legend>Background</legend>
         <div>
-          {BACKGROUNDS.map((b) => (
+          {BACKGROUNDS.map((choice) => backgroundOf(choice.id, dark)).map((b) => (
             <label key={b.id} title={b.label} style={{ background: `linear-gradient(${b.from}, ${b.to})` }}>
               <input type="radio" name="background" aria-label={b.label} checked={look.background === b.id} onChange={() => change({ background: b.id })} />
             </label>

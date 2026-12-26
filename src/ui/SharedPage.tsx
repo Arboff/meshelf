@@ -3,11 +3,13 @@ import { useEffect, useRef, useState } from 'react';
 import { MM_PER, type Measurement, type SharedModel } from '../../shared/types.ts';
 import { api, ApiError } from '../api.ts';
 import { fetchMesh } from '../meshes.ts';
+import { useDark } from '../theme.ts';
 import { amount, size } from '../viewer/format.ts';
 import { TOOLS, type Tool } from '../viewer/measure.ts';
 import { borrowViewer, returnViewer } from '../viewer/pool.ts';
 import type { Viewer } from '../viewer/Viewer.ts';
 import { Credit } from './Credit.tsx';
+import { ThemeButton } from './ThemeButton.tsx';
 import { coverStage, MeasureTools, StageHint, StageNote, TOUCH, useWide, ViewButtons } from './stage.tsx';
 
 /** What someone sees who was sent a link. Nothing done here is saved. */
@@ -39,6 +41,8 @@ export function SharedPage({ token }: { token: string }) {
 
 function SharedStage({ token, shared: { model, look, displayUnit } }: { token: string; shared: SharedModel }) {
   const wide = useWide();
+  const dark = useDark();
+  const [wire, setWire] = useState(look.display === 'wire');
   const [tool, setTool] = useState<Tool | null>(null);
   const [draft, setDraft] = useState<{ step: number; preview: Measurement | null }>({ step: 0, preview: null });
   const [mine, setMine] = useState<Measurement[]>([]);
@@ -99,6 +103,10 @@ function SharedStage({ token, shared: { model, look, displayUnit } }: { token: s
   }, [token, attempt]);
 
   useEffect(() => coverStage(viewer.current, host.current!.parentElement!, wide), [wide]);
+  useEffect(
+    () => viewer.current?.setLook({ ...look, display: wire ? 'wire' : look.display === 'wire' ? 'edges' : look.display }, displayUnit, 0.2),
+    [wire, dark],
+  );
   useEffect(() => viewer.current?.setTool(tool), [tool]);
   useEffect(() => viewer.current?.setMeasurements([...model.measurements, ...mine], null), [mine]);
   useEffect(() => {
@@ -129,6 +137,7 @@ function SharedStage({ token, shared: { model, look, displayUnit } }: { token: s
             <Trash2 /> <span className="roomy">Clear measurements</span>
           </button>
         )}
+        <ThemeButton className="icon-button" />
         <a className="button main" aria-label="Download the STL file" href={file} download>
           <Download /> <span>Download</span>
         </a>
@@ -138,7 +147,7 @@ function SharedStage({ token, shared: { model, look, displayUnit } }: { token: s
         <StageNote loading={loading} problem={problem} onRetry={viewer.current ? () => setAttempt((n) => n + 1) : undefined} />
         <StageHint tool={tool} draft={draft} units={model.units} displayUnit={displayUnit} onStop={() => setTool(null)} />
         <MeasureTools tool={tool} ready={ready} onTool={(next) => setTool((now) => (now === next ? null : next))} />
-        <ViewButtons viewer={viewer} />
+        <ViewButtons viewer={viewer} wire={wire} onWire={setWire} />
       </div>
       <footer className="shared-foot">
         <Credit />

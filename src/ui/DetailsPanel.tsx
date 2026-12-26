@@ -1,7 +1,6 @@
 import { Download, Paperclip, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
-import { Quaternion, Vector3 } from 'three';
-import { isOriginal } from '../../shared/scale.ts';
+import { isOriginal, isUnturned } from '../../shared/scale.ts';
 import { MM_PER, UNITS, type Model, type Unit, type Vec3 } from '../../shared/types.ts';
 import { api } from '../api.ts';
 import { complain, patchModel, putModel, trashModel, useApp } from '../state.ts';
@@ -10,20 +9,26 @@ import { amount, bytes, size } from '../viewer/format.ts';
 import type { Samples } from '../viewer/mesh-core.ts';
 import { SavedText, Switch, TagEditor } from './controls.tsx';
 import { FolderSelect } from './folders.tsx';
+import { RotateField, type Turn } from './RotateField.tsx';
 import { SizeField } from './SizeField.tsx';
 import { UnlockDialog } from './UnlockDialog.tsx';
 import { UNIT_NAMES } from './UploadDialog.tsx';
 
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
-export function DetailsPanel({ model, openEdges, samples, laying, ready, trying, onTry, onLay, onTrashed }: {
+export function DetailsPanel({ model, openEdges, samples, laying, ready, trying, turning, rings, onTry, onTurn, onRings, onLay, onTrashed }: {
   model: Model;
   openEdges: number;
   samples: Samples | null;
   laying: boolean;
   ready: boolean;
   trying: Vec3 | null;
+  /** A rotation that is being tried out, and whether the rings for it are shown. */
+  turning: Turn | null;
+  rings: boolean;
   onTry: (scale: Vec3 | null) => void;
+  onTurn: (turn: Turn | null) => void;
+  onRings: (on: boolean) => void;
   onLay: () => void;
   onTrashed: () => void;
 }) {
@@ -35,12 +40,7 @@ export function DetailsPanel({ model, openEdges, samples, laying, ready, trying,
   const input = useRef<HTMLInputElement>(null);
   const save = (patch: Parameters<typeof patchModel>[1]) => void patchModel(model.id, patch);
 
-  const turn = (axis: 'x' | 'y' | 'z') => {
-    const direction = new Vector3(Number(axis === 'x'), Number(axis === 'y'), Number(axis === 'z'));
-    const next = new Quaternion().setFromAxisAngle(direction, Math.PI / 2).multiply(new Quaternion().fromArray(model.orientation)).normalize();
-    save({ orientation: next.toArray() as Model['orientation'] });
-  };
-  const turned = model.orientation.join() !== '0,0,0,1';
+  const asDrawn = isOriginal(model.scale) && isUnturned(model.orientation);
 
   const attach = async (files: File[]) => {
     for (const file of files) {
@@ -62,6 +62,7 @@ export function DetailsPanel({ model, openEdges, samples, laying, ready, trying,
     <>
       <SavedText label="Name" required value={model.name} onSave={(name) => save({ name })} />
       <SizeField model={model} unit={unit} trying={trying} ready={ready} onTry={onTry} />
+      <RotateField model={model} trying={turning} ready={ready} rings={rings} laying={laying} onTry={onTurn} onRings={onRings} onLay={onLay} />
       <FolderSelect value={model.folder} onChange={(folder) => save({ folder })} />
       <TagEditor tags={model.tags} known={[...new Set(models.flatMap((m) => m.tags))].sort()} onChange={(tags) => save({ tags })} />
       <SavedText label="Notes" multiline value={model.notes} placeholder="Screws, tolerances, what it fits" onSave={(notes) => save({ notes })} />
@@ -86,25 +87,6 @@ export function DetailsPanel({ model, openEdges, samples, laying, ready, trying,
         <small>
           That makes it {size(model, unit)}. If that looks wrong, choose another unit.
         </small>
-      </div>
-
-      <div className="field">
-        <span>Position on the plate</span>
-        <div className="row-actions">
-          <button type="button" className="button small" aria-pressed={laying} disabled={!ready} onClick={onLay}>
-            Lay on a face
-          </button>
-          {(['x', 'y', 'z'] as const).map((axis) => (
-            <button key={axis} type="button" className="button small" disabled={!ready} aria-label={`Turn 90 degrees around ${axis.toUpperCase()}`} onClick={() => turn(axis)}>
-              {axis.toUpperCase()} 90°
-            </button>
-          ))}
-          {turned && (
-            <button type="button" className="button small" onClick={() => save({ orientation: [0, 0, 0, 1] })}>
-              Reset
-            </button>
-          )}
-        </div>
       </div>
 
       <div className="field">
@@ -178,13 +160,13 @@ export function DetailsPanel({ model, openEdges, samples, laying, ready, trying,
       </dl>
 
       <div className="row-actions">
-        {!isOriginal(model.scale) && (
-          <a className="button" href={api.resizedUrl(model.id)} download>
-            <Download /> Download resized
+        {!asDrawn && (
+          <a className="button" href={api.savedUrl(model.id)} download>
+            <Download /> Download STL
           </a>
         )}
         <a className="button" href={api.fileUrl(model.id)} download={model.fileName}>
-          <Download /> {isOriginal(model.scale) ? 'Download STL' : 'Original file'}
+          <Download /> {asDrawn ? 'Download STL' : 'Original file'}
         </a>
         <button type="button" className="button danger" onClick={() => void trashModel(model).then(onTrashed)}>
           <Trash2 /> Move to trash

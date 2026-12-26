@@ -1,13 +1,14 @@
-import { ArrowLeft, Aperture, Download, Info, Link2, LockKeyhole, Palette, Printer, Ruler, type LucideIcon } from 'lucide-react';
+import { ArrowLeft, Aperture, Download, Info, Link2, LockKeyhole, Palette, Printer, Ruler, Scissors, type LucideIcon } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { isOriginal } from '../../shared/scale.ts';
+import { isOriginal, isUnturned } from '../../shared/scale.ts';
 import type { Measurement, Model, Vec3 } from '../../shared/types.ts';
 import { api } from '../api.ts';
 import { folderUrl, lastFolder } from '../folders.ts';
 import { fetchMesh } from '../meshes.ts';
 import { download } from '../picture.ts';
 import { go, link } from '../router.ts';
-import { complain, getState, patchModel, toast, useApp } from '../state.ts';
+import { changeSettings, complain, getState, patchModel, toast, useApp } from '../state.ts';
+import { useDark } from '../theme.ts';
 import { queueThumb } from '../thumbs.ts';
 import { part } from '../update.ts';
 import { TOOLS, type Tool } from '../viewer/measure.ts';
@@ -19,17 +20,21 @@ import { LookPanel } from './LookPanel.tsx';
 import { MeasurePanel } from './MeasurePanel.tsx';
 import { PrintPanel } from './PrintPanel.tsx';
 import type { Printing } from './PrintShow.tsx';
+import type { Turn } from './RotateField.tsx';
 import { ShareDialog } from './ShareDialog.tsx';
 import { coverStage, MeasureTools, StageHint, StageNote, TOUCH, useWide, ViewButtons, WIDE } from './stage.tsx';
+import { ThemeButton } from './ThemeButton.tsx';
 import { UnlockDialog } from './UnlockDialog.tsx';
 
 const RenderRoom = lazy(() => part(() => import('./RenderRoom.tsx')));
+const SplitRoom = lazy(() => part(() => import('./SplitRoom.tsx')));
 const PrintShow = lazy(() => part(() => import('./PrintShow.tsx')));
 
-type Panel = 'print' | 'measure' | 'look' | 'render' | 'details';
+type Panel = 'print' | 'measure' | 'split' | 'look' | 'render' | 'details';
 const PANELS: { id: Panel; label: string; icon: LucideIcon }[] = [
   { id: 'print', label: 'Print', icon: Printer },
   { id: 'measure', label: 'Measure', icon: Ruler },
+  { id: 'split', label: 'Split', icon: Scissors },
   { id: 'look', label: 'Look', icon: Palette },
   { id: 'render', label: 'Render', icon: Aperture },
   { id: 'details', label: 'Details', icon: Info },
@@ -69,6 +74,8 @@ function Workbench({ model }: { model: Model }) {
   const [panel, setPanel] = useState<Panel | null>(WIDE.matches ? 'print' : null);
   /** The picture stays when its panel is folded away on a phone, to see it larger. */
   const [rendering, setRendering] = useState(false);
+  /** The same goes for a model that is being taken apart. */
+  const [splitting, setSplitting] = useState(false);
   /** Whether the print is being simulated, and how long it takes once that is known. */
   const [simulating, setSimulating] = useState(false);
   const [printing, setPrinting] = useState<Printing | null>(null);
@@ -83,6 +90,9 @@ function Workbench({ model }: { model: Model }) {
   const [attempt, setAttempt] = useState(0);
   /** A size that is being tried out, and the one the model on screen was loaded at. */
   const [trying, setTrying] = useState<Vec3 | null>(null);
+  /** The same for a rotation, and whether there are rings around the model to turn it with. */
+  const [turning, setTurning] = useState<Turn | null>(null);
+  const [rings, setRings] = useState(false);
   const [loadedAt, setLoadedAt] = useState<Vec3 | null>(null);
   const [openEdges, setOpenEdges] = useState(0);
   const [samples, setSamples] = useState<Samples | null>(null);
@@ -108,9 +118,10 @@ function Workbench({ model }: { model: Model }) {
           setSelected(measurement.id);
         },
         onLay: (orientation) => {
-          void patchModel(id, { orientation });
+          setTurning(orientation);
           setTool(null);
         },
+        onTurn: setTurning,
         onMiss: () => TOUCH.matches && navigator.vibrate?.([10, 40, 10]),
       });
     } catch {
@@ -160,23 +171,33 @@ function Workbench({ model }: { model: Model }) {
   }, [id, scale, attempt]);
 
   const placement = model.orientation.join();
+  const position = (turning ?? model.orientation).join();
+  const dark = useDark();
   const measuring = panel === 'measure';
-  useEffect(() => coverStage(viewer.current, host.current!.parentElement!, wide), [wide, measuring, simulating]);
+  useEffect(() => coverStage(viewer.current, host.current!.parentElement!, wide), [wide, measuring, simulating, splitting]);
   const wanted = (trying ?? model.scale).join();
   useEffect(() => {
     const target = trying ?? model.scale;
     const same = !loadedAt || target.every((s, k) => s === loadedAt[k]);
-    viewer.current?.setPlacement({ ...model, stretch: same ? undefined : (target.map((s, k) => s / loadedAt[k]) as Vec3) });
-  }, [placement, model.units, model.color, wanted, loadedAt]);
+    viewer.current?.setPlacement({ ...model, orientation: turning ?? model.orientation, stretch: same ? undefined : (target.map((s, k) => s / loadedAt[k]) as Vec3) });
+  }, [position, model.units, model.color, wanted, loadedAt]);
   // Points picked while a size is only being tried would belong to neither.
-  const usable = ready && !trying && !simulating;
+  const usable = ready && !trying && !simulating && !splitting;
   useEffect(
     () => viewer.current?.setLook(settings.look, settings.displayUnit, print.filament.layerHeight),
-    [settings.look, settings.displayUnit, print.filament.layerHeight],
+    [settings.look, settings.displayUnit, print.filament.layerHeight, dark],
   );
+  const showRings = rings && ready && panel === 'details' && tool !== 'lay';
+  useEffect(() => viewer.current?.setRings(showRings), [showRings]);
+  const lastDisplay = useRef('edges');
+  const wire = settings.look.display === 'wire';
+  const setWire = (on: boolean) => {
+    if (on) lastDisplay.current = settings.look.display;
+    changeSettings((s) => ({ ...s, look: { ...s.look, display: on ? 'wire' : lastDisplay.current } }));
+  };
   useEffect(() => viewer.current?.setMeasurements(model.measurements, selected), [model.measurements, selected]);
   useEffect(() => viewer.current?.setTool(tool), [tool]);
-  useEffect(() => viewer.current?.setSection(section), [section]);
+  useEffect(() => viewer.current?.setSection(splitting ? null : section), [section, splitting]);
 
   useEffect(() => {
     if (!ready) return;
@@ -203,9 +224,16 @@ function Workbench({ model }: { model: Model }) {
 
   const choosePanel = (next: Panel) => {
     const value = !wide && panel === next ? null : next;
-    if (value !== 'details') setTrying(null);
-    if (value) setRendering(value === 'render');
-    if (value === 'render') setTool(null);
+    if (value !== 'details') {
+      setTrying(null);
+      setTurning(null);
+      setRings(false);
+    }
+    if (value) {
+      setRendering(value === 'render');
+      setSplitting(value === 'split');
+    }
+    if (value === 'render' || value === 'split') setTool(null);
     if (value && value !== 'print' && value !== 'look') setSimulating(false);
     setPanel(value);
     if (value !== 'measure' && !wide) setTool(null);
@@ -235,7 +263,12 @@ function Workbench({ model }: { model: Model }) {
       const target = event.target as HTMLElement;
       if (target.closest('input:not([type=radio]):not([type=checkbox]):not([type=range]), textarea, select, dialog')) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
-      if (rendering || (simulating && event.key !== 'f')) return;
+      if (event.key.toLowerCase() === 'w' && !rendering && !simulating) {
+        setWire(!wire);
+        event.preventDefault();
+        return;
+      }
+      if (rendering || splitting || (simulating && event.key !== 'f')) return;
       const shortcut = TOOLS.find((t) => t.key.toLowerCase() === event.key.toLowerCase());
       if (shortcut && usable) {
         chooseTool(shortcut.id);
@@ -244,6 +277,7 @@ function Workbench({ model }: { model: Model }) {
         if (!viewer.current?.undoPoint()) {
           setTool(null);
           setSelected(null);
+          setRings(false);
         }
       } else if (event.key.toLowerCase() === 'f') viewer.current?.fit();
       else if ((event.key === 'Delete' || event.key === 'Backspace') && selected) removeMeasurement(selected);
@@ -277,6 +311,7 @@ function Workbench({ model }: { model: Model }) {
             <li key={tag}>{tag}</li>
           ))}
         </ul>
+        <ThemeButton className="icon-button" />
         <button
           type="button"
           className={model.share ? 'icon-button lit' : 'icon-button'}
@@ -286,7 +321,7 @@ function Workbench({ model }: { model: Model }) {
         >
           <Link2 />
         </button>
-        <a className="icon-button" aria-label="Download the STL file" title="Download the STL file" href={isOriginal(model.scale) ? api.fileUrl(id) : api.resizedUrl(id)} download>
+        <a className="icon-button" aria-label="Download the STL file" title="Download the STL file" href={isOriginal(model.scale) && isUnturned(model.orientation) ? api.fileUrl(id) : api.savedUrl(id)} download>
           <Download />
         </a>
       </header>
@@ -302,7 +337,7 @@ function Workbench({ model }: { model: Model }) {
         />
 
         <StageHint tool={tool} draft={draft} units={model.units} displayUnit={settings.displayUnit} onStop={() => setTool(null)} />
-        {(wide || panel === 'measure') && !simulating && (
+        {(wide || panel === 'measure') && !simulating && !splitting && (
           <MeasureTools
             tool={tool}
             ready={usable}
@@ -312,7 +347,7 @@ function Workbench({ model }: { model: Model }) {
             }}
           />
         )}
-        {!simulating && <ViewButtons viewer={viewer} />}
+        {!simulating && !splitting && <ViewButtons viewer={viewer} wire={wire} onWire={setWire} />}
         {simulating && (
           <Suspense fallback={null}>
             <PrintShow
@@ -342,7 +377,23 @@ function Workbench({ model }: { model: Model }) {
           <RenderRoom model={model} viewer={viewer} ready={ready} loadedAt={loadedAt?.join() ?? ''} problem={problem} panel={panel === 'render'} />
         </Suspense>
       )}
-      {panel && panel !== 'render' && (
+      {splitting && (
+        <Suspense fallback={panel === 'split' && <section className="panel" aria-label="Split" />}>
+          <SplitRoom
+            model={model}
+            viewer={viewer}
+            ready={ready}
+            loadedAt={loadedAt?.join() ?? ''}
+            unit={settings.displayUnit}
+            display={settings.look.display}
+            wire={wire}
+            onWire={setWire}
+            panel={panel === 'split'}
+            onSize={() => choosePanel('details')}
+          />
+        </Suspense>
+      )}
+      {panel && panel !== 'render' && panel !== 'split' && (
         <section className="panel" aria-label={PANELS.find((p) => p.id === panel)!.label}>
           {panel === 'print' && (
             <PrintPanel
@@ -386,12 +437,19 @@ function Workbench({ model }: { model: Model }) {
               laying={tool === 'lay'}
               ready={ready}
               trying={trying}
+              turning={turning}
+              rings={rings}
               onTry={(scale) => {
                 setTrying(scale);
                 setTool(null);
               }}
+              onTurn={setTurning}
+              onRings={(on) => {
+                setRings(on);
+                setTool(null);
+              }}
               onLay={() => {
-                setTrying(null);
+                setRings(false);
                 chooseTool('lay');
               }}
               onTrashed={() => go(back)}

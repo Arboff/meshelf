@@ -6,19 +6,20 @@ import { Viewer, type ViewerEvents } from './Viewer.ts';
  * from page to page. Its model is cleared in between, which gives the graphics memory back.
  */
 let idle: Viewer | null = null;
+let lent = 0;
 
 export function borrowViewer(host: HTMLElement, events: ViewerEvents = {}): Viewer {
-  const viewer = idle;
+  const kept = idle;
   idle = null;
-  if (!viewer?.usable) {
-    viewer?.dispose();
-    return new Viewer(host, events);
-  }
-  viewer.attach(host, events);
+  if (kept?.usable) kept.attach(host, events);
+  else kept?.dispose();
+  const viewer = kept?.usable ? kept : new Viewer(host, events);
+  lent++;
   return viewer;
 }
 
 export function returnViewer(viewer: Viewer) {
+  lent--;
   if (idle || !viewer.usable) return viewer.dispose();
   viewer.detach();
   idle = viewer;
@@ -26,9 +27,10 @@ export function returnViewer(viewer: Viewer) {
 
 /** Gets a viewer ready while the library is being looked at. */
 export function warmViewer(look: LookSettings) {
-  if (idle) return;
+  // One that is in use comes back later, already warm.
+  if (idle || lent) return;
   try {
-    const viewer = new Viewer(document.createElement('div'));
+    const viewer = borrowViewer(document.createElement('div'));
     viewer.warm(look);
     returnViewer(viewer);
   } catch {

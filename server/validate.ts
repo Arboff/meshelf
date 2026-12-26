@@ -1,6 +1,6 @@
 import { completePrint } from '../shared/defaults.ts';
 import { MAX_SCALE, MIN_SCALE } from '../shared/scale.ts';
-import { UNITS, type Measurement, type ModelPatch, type PrintSettings, type Settings, type Unit, type Vec3 } from '../shared/types.ts';
+import { UNITS, type Measurement, type ModelPatch, type PrintSettings, type Settings, type SplitPlan, type Unit, type Vec3 } from '../shared/types.ts';
 import { UserError } from './errors.ts';
 
 const bad = (what: string): never => {
@@ -55,6 +55,27 @@ function measurement(v: unknown): Measurement {
     default:
       return bad('A measurement');
   }
+}
+
+function split(v: unknown): SplitPlan {
+  const what = 'A cut';
+  if (!isObject(v) || !Array.isArray(v.cuts) || v.cuts.length > 200) return bad('The list of cuts');
+  return {
+    pegs: bool(v.pegs, what),
+    gap: num(v.gap, 0, 2, what),
+    cuts: v.cuts.map((c) => {
+      if (!isObject(c)) return bad(what);
+      const normal = vec(c.normal, what), long = Math.hypot(...normal);
+      if (!(long > 1e-9)) return bad(what);
+      return {
+        id: text(c.id, 64, what),
+        at: vec(c.at, what),
+        normal: normal.map((n) => n / long) as Vec3,
+        ...(c.whole === true ? { whole: true as const } : {}),
+        ...(c.peg === 'up' || c.peg === 'down' ? { peg: c.peg } : {}),
+      };
+    }),
+  };
 }
 
 function print(v: unknown): PrintSettings {
@@ -137,6 +158,7 @@ export function modelPatch(body: unknown): ModelPatch {
     if (!Array.isArray(body.measurements) || body.measurements.length > 500) return bad('The measurement list');
     patch.measurements = body.measurements.map(measurement);
   }
+  if ('split' in body) patch.split = body.split === null ? null : split(body.split);
   return patch;
 }
 

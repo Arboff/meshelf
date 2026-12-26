@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Great place to store and view your 3D models for homelab / self-hosting.</b><br>
-  Upload STL files, look at them in 3D, measure and resize them, render them in real surroundings, and watch how they print.
+  Upload STL files, look at them in 3D, measure, resize and split them for printing, render them in real surroundings, and watch how they print.
 </p>
 
 <p align="center">
@@ -46,16 +46,22 @@ Open **http://localhost:3865** and sign in.
 - **One small container.** No database to set up. Every model is a plain folder with your original STL, byte for byte.
 - **A real 3D viewer.** Light, white, dark and cutting-mat backgrounds, matte to metal finishes, clear resin, wireframe, see-through, overhangs, and cutting a model open.
 - **Measuring that snaps.** Distance, wall thickness, angle and diameter, with snapping to corners, edges and holes. Measurements are saved with the model.
+- **Splitting for print.** Click a leg and it comes off, with a square peg on one side and a matching hole on the other. Download all parts as STL files in a ZIP.
 - **Realistic renders.** Your model on a desk, a shelf, a garden table or in a forest, with real light and shadows. Ready to post.
 - **Print simulation.** Watch it print layer by layer, in filament or resin, and see how long it takes.
 - **Filament and resin estimates.** Grams, metres, millilitres and cost, worked out from walls, infill and supports, before you open a slicer.
-- **Resizing.** By percentage or by typing millimetres, with or without locked proportions. The new size is saved, and the original file stays.
+- **Resizing and rotating.** Type millimetres, percent or degrees, or turn the model by hand. Both are saved, and the original file stays.
 - **Private models.** A second password hides the models you don't want everyone to see.
 - **Share with a link.** Send one model to a friend or a client. They view it in 3D, measure it and download it without a password, and see nothing else.
 - **Tidy.** Folders inside folders, tags, notes, search, a trash you can undo, and a ZIP backup of everything.
 - **Keeps the source.** Attach the AutoCAD DWG, or any other file, next to its STL.
+- **Light and dark.** It follows your device, or you switch with one button.
 - **Good on a phone.** Measure by touch, with a magnifier under your finger.
 - **Runs on Intel, AMD and ARM**, including Apple Silicon Macs and a 64-bit Raspberry Pi.
+
+### Split an STL file into parts that plug together
+
+![A cat model split into six parts with square pegs, and a tilted cutting plane at its neck](docs/split.jpg)
 
 ### Render your model like a product photo
 
@@ -76,6 +82,10 @@ Open **http://localhost:3865** and sign in.
 ### Cut a model open and change how it looks
 
 ![Section view of a vase with colour, surface and background options](docs/section-view.jpg)
+
+### Turn it any way you like, in dark mode too
+
+![Rotating an STL model with coloured rings in dark mode](docs/dark-mode.jpg)
 
 ### Share an STL file with a link
 
@@ -335,9 +345,31 @@ Under **Print**, press **Simulate the print**. You can pause, jump to any layer,
 
 The printing time includes speeding up, slowing down for corners and cooling small layers. For the best match, enter your printer's speed and acceleration, or your resin's exposure times, and choose **Use for all models**. It is a preview, not a file for your printer: you still need a slicer to print.
 
-## Change the size
+## Split a model into parts
 
-Under **Details**, type a new width, depth or height, or a percentage. With the lock on, the other sides follow. Measurements, estimates and downloads use the new size, and you can go back to the original at any time.
+Too big for your printer, or easier to print in pieces? Open a model and choose **Split**.
+
+| Tool | What it does |
+| --- | --- |
+| **Limb** | Click a leg, an arm, a tail or a handle, and it comes off where it meets the body |
+| **Draw** | Draw a line across the model like a knife |
+| **Plane** | Puts a cutting plane into the model that you move by hand, for places that are hard to reach |
+
+Every cut gets a square peg that narrows towards its tip, and a hole of the same shape. The hole is 0.2 mm wider on every side, so the parts slide together. Choose 0.1 or 0.3 mm if your printer needs it, swap the peg and the hole, or turn pegs off.
+
+To adjust a cut, open it in the list and press **Move and tilt by hand**. The arrow moves the plane, the rings tilt it and the dot slides it somewhere else. **Only at the dot** cuts just that spot and leaves everything else the plane goes through alone.
+
+**Download parts** gives you a ZIP with one STL file for each part, in millimetres and standing on the plate. To print a model bigger, set its size under **Details** first or later: the cuts move along, and the gap stays the same.
+
+Splitting works best on closed models. It runs in your browser, and your original file is never changed.
+
+## Change the size and rotation
+
+Under **Details**, type a new width, depth or height, or a percentage. With the lock on, the other sides follow.
+
+For the rotation, type degrees, use the 90° buttons, or press **Turn by hand** and drag a ring. **Lay on a face** puts the side you pick on the plate.
+
+You see both before you save them. Measurements, estimates and downloads then use them, and you can go back to the original at any time.
 
 ## Private models
 
@@ -355,7 +387,7 @@ Ten wrong passwords pause sign-in for that visitor for a few minutes. Set `TRUST
 
 ## Tips
 
-**Measuring keys:** `D` distance, `T` thickness, `A` angle, `C` diameter, `F` fit the view, `Esc` stop.
+**Keys:** `D` distance, `T` thickness, `A` angle, `C` diameter, `W` wireframe, `F` fit the view, `Esc` stop.
 
 **From AutoCAD:** export closed solids with `STLOUT`, and join overlapping parts with `UNION` first. STL files do not store their unit, so choose the one you drew in when you upload. Drop the DWG together with the STL and Meshelf keeps them together when the names match.
 

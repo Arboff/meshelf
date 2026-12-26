@@ -1,16 +1,45 @@
+import { useSyncExternalStore } from 'react';
+
 export type Theme = 'light' | 'dark' | 'auto';
 const KEY = 'meshelf-theme';
-const dark = matchMedia('(prefers-color-scheme: dark)');
+const device = matchMedia('(prefers-color-scheme: dark)');
+const listeners = new Set<() => void>();
 
-export const getTheme = (): Theme => (localStorage.getItem(KEY) as Theme | null) ?? 'light';
+export function getTheme(): Theme {
+  try {
+    const saved = localStorage.getItem(KEY);
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // Some private windows keep nothing.
+  }
+  return 'auto';
+}
+
+export const isDark = () => document.documentElement.dataset.theme === 'dark';
 
 export function applyTheme() {
-  const theme = getTheme();
-  const on = theme === 'dark' || (theme === 'auto' && dark.matches);
-  document.documentElement.dataset.theme = on ? 'dark' : 'light';
+  const theme = getTheme(), before = isDark();
+  const dark = theme === 'dark' || (theme === 'auto' && device.matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  if (dark !== before) for (const tell of listeners) tell();
 }
+
 export function setTheme(theme: Theme) {
-  localStorage.setItem(KEY, theme);
+  try {
+    localStorage.setItem(KEY, theme);
+  } catch {
+    // It then lasts as long as the page.
+  }
   applyTheme();
+  if (isDark() === (theme === 'dark') || theme === 'auto') return;
+  document.documentElement.dataset.theme = theme;
+  for (const tell of listeners) tell();
 }
-dark.addEventListener('change', applyTheme);
+device.addEventListener('change', applyTheme);
+
+/** Whether the app is dark at the moment. */
+export const useDark = () =>
+  useSyncExternalStore((tell) => {
+    listeners.add(tell);
+    return () => void listeners.delete(tell);
+  }, isDark);

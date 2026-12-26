@@ -28,6 +28,7 @@ import { Confirm } from './controls.tsx';
 import { Credit } from './Credit.tsx';
 import { dragging, FolderDialog, FolderTile, MoveDialog, useDropTarget } from './folders.tsx';
 import { SettingsDialog } from './SettingsDialog.tsx';
+import { ThemeButton } from './ThemeButton.tsx';
 import { UnlockDialog } from './UnlockDialog.tsx';
 
 type Sort = 'newest' | 'changed' | 'name' | 'largest';
@@ -39,8 +40,10 @@ const SORTS: Record<Sort, { label: string; compare: (a: Model, b: Model) => numb
 };
 const volume = (m: Model) => (m.stats.volume * MM_PER[m.units] ** 3) / 1000;
 
+/** So many models are drawn at a time. */
+const PORTION = 60;
 /** Remembers filters while a model is open, so going back lands where you were. */
-const kept = { query: '', tags: [] as string[], shared: false, sort: 'newest' as Sort, trash: false, scroll: new Map<string, number>() };
+const kept = { room: PORTION, query: '', tags: [] as string[], shared: false, sort: 'newest' as Sort, trash: false, scroll: new Map<string, number>() };
 
 type Open = 'settings' | 'unlock' | 'empty' | 'new-folder' | 'rename' | 'move-folder' | 'delete-folder' | 'move-models' | null;
 
@@ -57,7 +60,9 @@ export function Library({ folderId, onUpload }: { folderId: string | null; onUpl
   const [picked, setPicked] = useState<Set<string> | null>(null);
   const [dialog, setDialog] = useState<Open>(null);
   const search = useRef<HTMLInputElement>(null);
-  Object.assign(kept, { query, tags, sort, trash, shared: onlyShared });
+  /** How many models are drawn. More are added while scrolling, so a large library opens as fast as a small one. */
+  const [room, setRoom] = useState(kept.room);
+  Object.assign(kept, { room, query, tags, sort, trash, shared: onlyShared });
 
   const path = trail(folders, folderId);
   const folder = path.at(-1);
@@ -176,6 +181,7 @@ export function Library({ folderId, onUpload }: { folderId: string | null; onUpl
               <span>{session.privateUnlocked ? 'Lock private' : 'Private'}</span>
             </button>
           )}
+          <ThemeButton className="head-button" />
           <button type="button" className="head-button" aria-label="Settings" onClick={() => setDialog('settings')}>
             <Settings2 />
           </button>
@@ -291,7 +297,7 @@ export function Library({ folderId, onUpload }: { folderId: string | null; onUpl
         )}
         {shown.length > 0 ? (
           <ul className="shelf">
-            {shown.map((model) => (
+            {shown.slice(0, room).map((model) => (
               <Tile
                 key={model.id}
                 model={model}
@@ -307,6 +313,7 @@ export function Library({ folderId, onUpload }: { folderId: string | null; onUpl
                 }
               />
             ))}
+            {shown.length > room && <More key={room} onSeen={() => setRoom(room + PORTION)} />}
           </ul>
         ) : (
           drawers.length === 0 && <Empty trash={trash} filtered={filtering} folder={folder} onUpload={onUpload} onClear={clear} />
@@ -394,6 +401,17 @@ function Crumb({ folder }: { folder: Folder | null }) {
       {folder?.name ?? 'All models'}
     </a>
   );
+}
+
+/** Stands where the next models will be, and asks for them before anyone gets there. */
+function More({ onSeen }: { onSeen: () => void }) {
+  const place = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    const watch = new IntersectionObserver(([entry]) => entry.isIntersecting && onSeen(), { rootMargin: '1500px' });
+    watch.observe(place.current!);
+    return () => watch.disconnect();
+  }, []);
+  return <li ref={place} aria-hidden />;
 }
 
 function Tile({ model, where, picked, load, onPick }: {

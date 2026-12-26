@@ -63,6 +63,26 @@ export interface PrintSettings {
   resin: ResinSettings;
 }
 
+/** Where to cut a model in two. Its place is given like that of a measurement. */
+export interface SplitCut {
+  id: string;
+  /** A point inside the limb to cut through, or anywhere on the plane for a cut through everything. */
+  at: Vec3;
+  normal: Vec3;
+  /** Goes through everything the plane meets, not just what is around the point. */
+  whole?: true;
+  /** The side with the peg, if it was chosen: the one the normal points to, or the other. */
+  peg?: 'up' | 'down';
+}
+
+/** How a model is taken apart for printing, with square pegs and holes that fit it back together. */
+export interface SplitPlan {
+  pegs: boolean;
+  /** Millimetres between a peg and its hole, on every side. */
+  gap: number;
+  cuts: SplitCut[];
+}
+
 export interface Attachment {
   name: string;
   size: number;
@@ -101,13 +121,14 @@ export interface Model {
   stats: StlStats;
   print: PrintSettings | null;
   measurements: Measurement[];
+  split: SplitPlan | null;
   attachments: Attachment[];
   /** Changes whenever the thumbnail does; 0 means there is none yet. */
   thumb: number;
 }
 
 export type ModelPatch = Partial<
-  Pick<Model, 'name' | 'private' | 'folder' | 'tags' | 'notes' | 'units' | 'color' | 'orientation' | 'scale' | 'print' | 'measurements'>
+  Pick<Model, 'name' | 'private' | 'folder' | 'tags' | 'notes' | 'units' | 'color' | 'orientation' | 'scale' | 'print' | 'measurements' | 'split'>
 >;
 
 /** What a shared link shows: the model itself, and nothing about the rest of the library. */
