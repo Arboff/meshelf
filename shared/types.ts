@@ -73,6 +73,8 @@ export interface SplitCut {
   whole?: true;
   /** The side with the peg, if it was chosen: the one the normal points to, or the other. */
   peg?: 'up' | 'down';
+  /** A closed line over the model that the cut goes through instead of straight on, so that it hides in creases. */
+  seam?: Vec3[];
 }
 
 /** How a model is taken apart for printing, with square pegs and holes that fit it back together. */

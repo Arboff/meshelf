@@ -1,6 +1,7 @@
 import { Triangle, Vector3 } from 'three';
 import type { Vec3 } from '../../shared/types.ts';
-import { add, areaOf, boxOf, depthIn, distance, fill, from, onto, refine, roomiest, thinned, turns, type Frame, type Ring, type Spot } from './flat.ts';
+import { drape, innerPoints, type Flat } from './bend.ts';
+import { above, add, areaOf, boxOf, depthIn, distance, fill, from, onto, refine, riseOf, roomiest, thinned, turns, type Frame, type Ring, type Spot } from './flat.ts';
 import { after, type Mesh } from './Mesh.ts';
 
 /**
@@ -20,6 +21,8 @@ export interface Peg {
   deep: number;
   /** The four corners of the mouth, anticlockwise when looking against `way`. */
   square: [Vec3, Vec3, Vec3, Vec3];
+  /** The level place it stands on, when the cut around it is not flat. */
+  flat?: Flat;
 }
 
 /** Width at the end as a share of the width at the mouth. */
@@ -31,6 +34,8 @@ const LARGEST = 8;
 const DEEP = 2.2;
 /** The hole goes this much further down than the peg reaches, on top of the gap, so the parts close fully. */
 const SPARE = 0.2;
+/** How far a level place goes on around a peg. */
+const LEDGE = 0.35;
 /** What should stay of the part around a hole. */
 const wall = (room: number) => Math.min(2, Math.max(0.8, room * 0.2));
 
@@ -111,6 +116,7 @@ export function addPegs(
         // Where bodies overlap, the hole has to go into each of them.
         for (const p of holed) p.carve.push({ peg, male: false });
         pegs.push(peg);
+        if (peg.flat) frame.bend!.flats.push(peg.flat);
         sides[region] = side;
       }
     }
@@ -261,6 +267,23 @@ function shape(
       fits = room(ax, ay) >= leave && room((ax + bx) / 2, (ay + by) / 2) >= leave;
     }
     if (!fits) continue;
+    const flat = frame.bend ? levelAt(frame, spot, angle, half, room) : undefined;
+    if (flat === null) continue;
+    const height = flat?.height ?? 0;
+    /** How high the cut lies around the peg, with its level place. */
+    const rise = (x: number, y: number) => {
+      const c = Math.cos(angle), s = Math.sin(angle), dx = x - spot.x, dy = y - spot.y;
+      const t = Math.min(1, Math.max(0, (Math.max(Math.abs(dx * c + dy * s), Math.abs(dy * c - dx * s)) - flat!.half) / flat!.blend));
+      return height + (riseOf(frame, x, y) - height) * t * t * (3 - 2 * t);
+    };
+    if (flat) {
+      // Making a place level must not bring the cut close to the outside.
+      const around = [flat.half, flat.half + flat.blend / 2].flatMap((r) => [0, 1, 2, 3].flatMap((i) => {
+        const [ax, ay] = corner(r, i), [bx, by] = corner(r, (i + 1) % 4);
+        return [[ax, ay], [(ax + bx) / 2, (ay + by) / 2]];
+      }));
+      if (!around.every(([x, y]) => spare(from(frame, x, y, rise(x, y)), leave * 0.6, region) >= leave * 0.6)) continue;
+    }
     for (let deep = half * DEEP + gap + SPARE; deep >= Math.max(half * 1.25, 1.6) + gap; deep *= 0.88) {
       let free = true;
       const steps = Math.max(3, Math.ceil(deep / half) * 2);
@@ -271,15 +294,33 @@ function shape(
           const [ax, ay] = corner(wide, i), [bx, by] = corner(wide, (i + 1) % 4);
           points.push([ax, ay], [(ax + bx) / 2, (ay + by) / 2]);
         }
-        free = points.every(([x, y]) => spare(from(frame, x, y, down * sign), leave, region) >= leave);
+        free = points.every(([x, y]) => spare(from(frame, x, y, height + down * sign), leave, region) >= leave);
+        // A bent cut can come back towards the hole from the side.
+        for (let i = 0; i < 4 && free && flat; i++) {
+          const [ax, ay] = corner(wide + leave / 2, i), [bx, by] = corner(wide + leave / 2, (i + 1) % 4);
+          free = [[ax, ay], [(ax + bx) / 2, (ay + by) / 2]].every(([x, y]) => sign * (rise(x, y) - height) < down);
+        }
       }
       if (!free) continue;
-      const square = [0, 1, 2, 3].map((i) => from(frame, ...corner(half, i))) as Peg['square'];
+      const square = [0, 1, 2, 3].map((i) => from(frame, ...corner(half, i), height)) as Peg['square'];
       if (sign < 0) square.reverse();
-      return { region, at: from(frame, spot.x, spot.y), way: [frame.n[0] * sign, frame.n[1] * sign, frame.n[2] * sign], half, tip: half * TAPER, deep, square };
+      return { ...(flat ? { flat } : {}), region, at: from(frame, spot.x, spot.y, height), way: [frame.n[0] * sign, frame.n[1] * sign, frame.n[2] * sign], half, tip: half * TAPER, deep, square };
     }
   }
   return null;
+}
+
+/** Where a bent cut can be made level for a peg, or null if there is not enough room to do that gently. */
+function levelAt(frame: Frame, spot: Spot, angle: number, half: number, room: (x: number, y: number) => number): Flat | null {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  const around = (r: number) => [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]].map(([a, b]) => [spot.x + (a * c - b * s) * r, spot.y + (a * s + b * c) * r]);
+  const wide = half + LEDGE, edge = around(wide);
+  const heights = [...edge, ...around(half / 2), [spot.x, spot.y]].map(([x, y]) => riseOf(frame, x, y));
+  const height = heights.reduce((sum, h) => sum + h, 0) / heights.length;
+  const free = Math.min(...edge.map(([x, y]) => room(x, y)));
+  const step = Math.max(...heights.map((h) => Math.abs(h - height)));
+  if (free < 0.25 || free < step * 0.8) return null;
+  return { x: spot.x, y: spot.y, angle, half: wide, blend: Math.min(free, Math.max(0.6, step * 2)), height };
 }
 
 /** How much of the solid is left around a point: up to the surface, the faces of other cuts and other holes. */
@@ -296,8 +337,8 @@ function spaceAround(mesh: Mesh, wishes: PegWish[], patches: Patch[], pegs: Peg[
     for (const patch of patches) {
       if (patch.region === region) continue;
       const { frame } = wishes[patch.region];
-      const away = Math.abs((at[0] - frame.at[0]) * frame.n[0] + (at[1] - frame.at[1]) * frame.n[1] + (at[2] - frame.at[2]) * frame.n[2]);
-      if (away >= most) continue;
+      // Next to a steep bend it can be a good deal closer than straight above or below.
+      if (Math.abs(above(frame, at)) >= most * (frame.bend ? 3 : 1)) continue;
       p.set(...at);
       for (const t of patch.triangles) {
         triangle.a.set(...mesh.point(mesh.tri[t * 3]));
@@ -357,6 +398,18 @@ function carve(mesh: Mesh, partOf: number[], patch: Patch, frame: Frame, gap: nu
   const rings = loops.map((way) => way.flatMap((v) => flat(mesh.point(v))));
   const vertex = loops.flat();
   for (const t of patch.triangles) partOf[t] = -1;
+  if (frame.bend) {
+    // Both sides get the same points, so that they lie flush on each other.
+    const inner = innerPoints(patch.rings, frame.bend.flats).flatMap((v, i, all) => (i % 2 ? [] : [[v, all[i + 1]]]));
+    const free = inner.filter(([x, y]) => patch.carve.every(({ peg }) => {
+      const c = Math.cos(peg.flat!.angle), s = Math.sin(peg.flat!.angle), dx = x - peg.flat!.x, dy = y - peg.flat!.y;
+      return Math.max(Math.abs(dx * c + dy * s), Math.abs(dy * c - dx * s)) > peg.half + LEDGE / 2;
+    }));
+    vertex.push(...free.map(([x, y]) => mesh.addVertex(from(frame, x, y, riseOf(frame, x, y)))));
+    const made = drape(rings, free.flatMap(([x, y]) => [patch.up ? -x : x, y]));
+    for (let i = 0; i < made.length; i += 3) put(vertex[made[i]], vertex[made[i + 1]], vertex[made[i + 2]]);
+    return;
+  }
   const made = fill(rings);
   for (let i = 0; i < made.length; i += 3) put(vertex[made[i]], vertex[made[i + 1]], vertex[made[i + 2]]);
 }

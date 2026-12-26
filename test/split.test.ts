@@ -199,5 +199,7 @@ test('cuts move along when the model is resized', () => {
   const tall = scaleSplit(plan, [1, 1, 2])!;
   // A plane at 45 degrees gets steeper, and (1, 0, -2) still lies in it.
   near(tall.cuts[1].normal[0] - 2 * tall.cuts[1].normal[2], 0, 1e-12);
+  const seam = Array.from({ length: 8 }, (_, i): Vec3 => [i, 1, 2]);
+  assert.deepEqual(scaleSplit({ ...plan, cuts: [{ ...plan.cuts[0], seam }] }, [2, 3, 4])!.cuts[0].seam, seam.map(([x]) => [x * 2, 3, 8]));
   assert.equal(scaleSplit(null, [2, 2, 2]), null);
 });

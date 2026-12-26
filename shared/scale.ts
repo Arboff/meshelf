@@ -39,7 +39,8 @@ export function scaleSplit(plan: SplitPlan | null, by: Vec3): SplitPlan | null {
     // Stretching a model tilts the planes in it.
     const n = c.normal.map((v, k) => v / by[k]) as Vec3;
     const long = Math.hypot(...n);
-    return { ...c, at: c.at.map((v, k) => v * by[k]) as Vec3, normal: n.map((v) => v / long) as Vec3 };
+    const move = (p: Vec3) => p.map((v, k) => v * by[k]) as Vec3;
+    return { ...c, at: move(c.at), normal: n.map((v) => v / long) as Vec3, ...(c.seam ? { seam: c.seam.map(move) } : {}) };
   });
   return { ...plan, cuts };
 }

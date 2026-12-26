@@ -1,5 +1,6 @@
 import earcut from 'earcut';
 import type { Vec3 } from '../../shared/types.ts';
+import type { Bend } from './bend.ts';
 
 export const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 export const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -22,7 +23,19 @@ export interface Frame {
   n: Vec3;
   u: Vec3;
   v: Vec3;
+  /** Set for a cut that is not flat: it lies above or below the plane. */
+  bend?: Bend;
 }
+/** How far above its plane a cut lies at x, y. */
+export const riseOf = (f: Frame, x: number, y: number) => f.bend?.at(x, y) ?? 0;
+/** How far a point is above a cut, measured across its plane. */
+export const above = (f: Frame, p: Vec3) => dot(f.n, add(p, f.at, -1)) - (f.bend ? f.bend.at(...onto(f, p)) : 0);
+
+/** Half the width of a closed line around a point, about. */
+export const wideOf = (at: Vec3, line: Vec3[]) => line.reduce((sum, p) => sum + distance(p, at) / line.length, 0);
+
+/** Whether two cuts are at the same place on a limb, going by their middles and how wide they are. */
+export const sameSpot = (a: Vec3, b: Vec3, wide: number) => distance(a, b) < wide * 1.2;
 
 export function frameOf(at: Vec3, normal: Vec3): Frame {
   const n = unit(normal);

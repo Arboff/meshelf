@@ -46,7 +46,7 @@ Open **http://localhost:3865** and sign in.
 - **One small container.** No database to set up. Every model is a plain folder with your original STL, byte for byte.
 - **A real 3D viewer.** Light, white, dark and cutting-mat backgrounds, matte to metal finishes, clear resin, wireframe, see-through, overhangs, and cutting a model open.
 - **Measuring that snaps.** Distance, wall thickness, angle and diameter, with snapping to corners, edges and holes. Measurements are saved with the model.
-- **Splitting for print.** Click a leg and it comes off, with a square peg on one side and a matching hole on the other. Download all parts as STL files in a ZIP.
+- **Splitting for print.** Open a model and Meshelf shows you good places to cut, along creases where the seam hardly shows. Every part gets a square peg or a matching hole. Download them all as STL files in a ZIP.
 - **Realistic renders.** Your model on a desk, a shelf, a garden table or in a forest, with real light and shadows. Ready to post.
 - **Print simulation.** Watch it print layer by layer, in filament or resin, and see how long it takes.
 - **Filament and resin estimates.** Grams, metres, millilitres and cost, worked out from walls, infill and supports, before you open a slicer.
@@ -61,7 +61,7 @@ Open **http://localhost:3865** and sign in.
 
 ### Split an STL file into parts that plug together
 
-![A cat model split into six parts with square pegs, and a tilted cutting plane at its neck](docs/split.jpg)
+![A cat model with six suggested seams along its creases, and the same cat taken apart into seven parts with square pegs](docs/split.jpg)
 
 ### Render your model like a product photo
 
@@ -349,15 +349,22 @@ The printing time includes speeding up, slowing down for corners and cooling sma
 
 Too big for your printer, or easier to print in pieces? Open a model and choose **Split**.
 
+Meshelf looks for good places to cut by itself, such as the neck, shoulders and hips, and draws them on the model as dashed lines. They follow creases, so the seams hardly show once the parts are glued. Click a plus to take one, or press **Cut all**.
+
+To choose the places yourself, use one of these:
+
 | Tool | What it does |
 | --- | --- |
 | **Limb** | Click a leg, an arm, a tail or a handle, and it comes off where it meets the body |
-| **Draw** | Draw a line across the model like a knife |
+| **Seam** | Draw along the model, roughly where it should come apart. The line finds the nearest crease and goes all the way around, and the cut is curved to follow it |
+| **Knife** | Draw a line across the model for a straight cut |
 | **Plane** | Puts a cutting plane into the model that you move by hand, for places that are hard to reach |
 
 Every cut gets a square peg that narrows towards its tip, and a hole of the same shape. The hole is 0.2 mm wider on every side, so the parts slide together. Choose 0.1 or 0.3 mm if your printer needs it, swap the peg and the hole, or turn pegs off.
 
-To adjust a cut, open it in the list and press **Move and tilt by hand**. The arrow moves the plane, the rings tilt it and the dot slides it somewhere else. **Only at the dot** cuts just that spot and leaves everything else the plane goes through alone.
+To adjust a cut, open it in the list. **Along the shape** turns a straight cut into one that follows the nearest crease, and **Straight** turns it back. For a curved cut, press **Move the line by hand** and drag its dots.
+
+For a straight cut, press **Move and tilt by hand**. The arrow moves the plane, the rings tilt it and the dot slides it somewhere else. **Only at the dot** cuts just that spot and leaves everything else the plane goes through alone.
 
 **Download parts** gives you a ZIP with one STL file for each part, in millimetres and standing on the plate. To print a model bigger, set its size under **Details** first or later: the cuts move along, and the gap stays the same.
 

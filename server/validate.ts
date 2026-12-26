@@ -73,6 +73,7 @@ function split(v: unknown): SplitPlan {
         normal: normal.map((n) => n / long) as Vec3,
         ...(c.whole === true ? { whole: true as const } : {}),
         ...(c.peg === 'up' || c.peg === 'down' ? { peg: c.peg } : {}),
+        ...(c.seam === undefined ? {} : { seam: Array.isArray(c.seam) && c.seam.length >= 8 && c.seam.length <= 400 ? c.seam.map((p) => vec(p, what)) : bad(what) }),
       };
     }),
   };

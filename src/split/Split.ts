@@ -1,12 +1,15 @@
 import { Triangle, Vector3 } from 'three';
 import type { MeshBVH } from 'three-mesh-bvh';
 import type { Vec3 } from '../../shared/types.ts';
+import { Bend } from './bend.ts';
 import { Bodies } from './bodies.ts';
 import { cut, regionAt, sameRegion, slice, type Blade, type Region } from './cut.ts';
-import { add, boxOf, cross, depthIn, dot, from, onto, roomiest, turns, unit, type Frame, type Ring } from './flat.ts';
+import { above, add, areaOf, boxOf, cross, depthIn, dot, frameOf, from, onto, roomiest, sameSpot, turns, unit, wideOf, type Frame, type Ring } from './flat.ts';
 import { LimbFinder, type Place } from './limb.ts';
 import { makeSolid, type Mesh, type Solid, type Source } from './Mesh.ts';
 import { addPegs, type Peg, type Swap } from './pegs.ts';
+import { REACH, SeamFinder, type Hidden } from './seam.ts';
+import { shadeAt } from './shade.ts';
 
 export interface Cut extends Blade {
   swap?: Swap;
@@ -61,6 +64,16 @@ export interface Result {
   pegs: Peg[];
 }
 
+/** A good place for a cut that was found without being asked. */
+export interface Idea {
+  blade: Blade;
+  /** The line around the model, with three numbers for each point, and half its width. */
+  line: number[];
+  wide: number;
+  /** Which triangles of the model come off there. */
+  takes: Uint8Array;
+}
+
 type Sides = { up: number; down: number }[];
 /** A region that was cut, and the cut it belongs to. */
 interface Made {
@@ -96,6 +109,8 @@ export class Split {
   private normals: Float32Array;
   /** What the last run left: the triangles with their pegs, and the part each of them is in. */
   private last: { cuts: Cut[]; mesh: Mesh; part: Int32Array; count: number } | null = null;
+  /** What was worked out for each line that a cut goes through. */
+  private bent = new Map<string, Frame>();
 
   constructor(source: Source, normals: Float32Array, bvh: MeshBVH) {
     this.source = source;
@@ -206,20 +221,9 @@ export class Split {
    * and something without any narrow place is cut right where it was tapped.
    */
   limb(point: Vec3, normal: Vec3, cuts: Cut[]): Blade[] {
-    const before = this.make(cuts);
-    const finder = new LimbFinder(this.solid, this.bodies, (a, b) => before.made.some((m) => crosses(m, a, b)));
-    const whole = before.volumes[this.partAt(before, point)];
-    const blade = ({ at, normal: n }: Place): Blade => ({ at, normal: n, whole: false });
-    /** How much of what the point is on comes off with it, as a share. All of it when the cuts do not separate anything. */
-    const share = (...blades: Blade[]) => {
-      const work = this.make([...cuts, ...blades]);
-      if (!blades.every((_, i) => work.made.some((m) => m.cut === cuts.length + i))) return 1;
-      return work.volumes[this.partAt(work, point)] / whole;
-    };
-    const joints = finder.joints(point, normal).sort((a, b) => b.growth - a.growth).slice(0, 7);
-    const off = joints.map((place) => ({ place, share: share(blade(place)) })).sort((a, b) => b.share - a.share);
-    // The largest piece that is clearly a limb, so that tapping a paw takes the whole leg.
-    const limb = off.find((o) => o.place.growth >= 1.8 && o.share < 0.28) ?? off.find((o) => o.place.growth >= 2.4 && o.share < 0.5);
+    const idea = this.ideaAt(point, cuts);
+    if (idea) return [idea.blade];
+    const { before, finder, whole, share, off, limb } = this.limbAt(point, normal, cuts);
     if (limb) return [blade(limb.place)];
     // Something like a handle has to be cut at both ends.
     const stuck = off.filter((o) => o.share === 1).map((o) => o.place);
@@ -242,14 +246,189 @@ export class Split {
     return [share(cut) < 1 ? cut : { ...cut, whole: true }];
   }
 
+  // --- Seams that hide -----------------------------------------------------------
+
+  private finder: SeamFinder | null = null;
+  /** Finds lines that keep to creases. Getting ready takes a moment, so that is left until it is needed. */
+  get seams() {
+    return (this.finder ??= new SeamFinder(this.solid, this.bodies));
+  }
+
+  /** The same cut along a line that hides well, or null if there is none that takes off about the same. */
+  hide(blade: Blade, cuts: Cut[]): Blade | null {
+    if (blade.whole) return null;
+    const off = (b: Blade) => {
+      const { made, sides, volumes } = this.make([...cuts, b]);
+      const mine = made.findIndex((m) => m.cut === cuts.length);
+      return mine < 0 ? 0 : Math.min(...sides[mine].map(({ up, down }) => Math.min(volumes[up], volumes[down])));
+    };
+    const flat = off(blade);
+    // The best crease may be a good bit closer to the body. The line is free to move there, unless something else comes off then.
+    for (const reach of REACH) {
+      const found = this.seams.hide(blade.at, blade.normal, reach), bent = found ? off(found.blade) : 0;
+      if (bent > flat * 0.6 && bent < flat * 1.8) return found!.blade;
+    }
+    return null;
+  }
+
+  /** Good places to take the model apart, found by itself. Gives null in between, so that other work can go first. */
+  *search(): Generator<Idea | null> {
+    const found: Blade[] = [];
+    /** The model without the pieces that were found so far. */
+    let now = this.uncut;
+    /** Whether every cut took a piece of its own off the same body. */
+    const apart = ({ made, sides, volumes }: Work, count: number) => {
+      const body = volumes.indexOf(Math.max(...volumes));
+      return Array.from({ length: count }, (_, i) => i).every((i) => made.some((m, k) => m.cut === i && sides[k].some(({ up, down }) => up === body || down === body)));
+    };
+    for (const { at, normal } of this.seams.tips(14)) {
+      yield null;
+      // Several ends belong to one limb, as toes do.
+      if (found.length && now.volumes[this.partAt(now, at)] < Math.max(...now.volumes)) continue;
+      const { finder, share, limb } = this.limbAt(at, normal, []);
+      // Next to nothing is not worth a cut of its own, and neither is the corner of a box.
+      if (!limb || limb.share < 0.004 || limb.share * this.solid.volume < limb.place.area ** 1.5 * 0.6) continue;
+      yield null;
+      const { place } = limb, wide = Math.sqrt(place.area / Math.PI);
+      const lines: Hidden[] = [];
+      const good = (l: Hidden) => {
+        const off = share(l.blade);
+        return off > limb.share * 0.6 && off < Math.max(limb.share * 1.3, Math.min(0.28, limb.share * 3.5));
+      };
+      let best: Hidden | undefined;
+      for (const reach of REACH) {
+        const line = this.seams.hide(place.at, place.normal, reach);
+        if (line) lines.push(line);
+        if (line && line.shows < 0.3 && good(line)) best = line;
+        if (best) break;
+        yield null;
+      }
+      // An arm that hangs down is best cut at the shoulder, further in than where it is free on all sides.
+      for (let k = 1; k <= 4 && !best; k++) {
+        const deeper = finder.narrow(add(place.at, place.normal, wide * 0.8 * k));
+        const line = deeper && this.seams.hide(deeper.at, deeper.normal, REACH[0]);
+        if (line) lines.push(line);
+        yield null;
+      }
+      best ??= lines.sort((a, b) => a.shows - b.shows).find(good);
+      yield null;
+      const idea = best?.blade ?? blade(place);
+      const reach = Math.max(wide, wideOf(idea.at, idea.seam ?? []));
+      if (this.ideas.some((i) => sameSpot(i.blade.at, idea.at, Math.max(i.wide, reach)))) continue;
+      const next = this.make([...found, idea]);
+      if (!apart(next, found.length + 1)) continue;
+      now = next;
+      found.push(idea);
+      // What came off is the side that is not the body.
+      const mine = next.made.findIndex((m) => m.cut === found.length - 1), body = next.volumes.indexOf(Math.max(...next.volumes));
+      const { up, down } = next.sides[mine].find((s) => s.up === body || s.down === body)!;
+      const takes = new Uint8Array(this.solid.mesh.triangles), { mesh, partOf } = next;
+      for (let t = 0; t < mesh.triangles; t++) if (partOf[t] === (up === body ? down : up) && !mesh.tag[t]) takes[mesh.origin[t]] = 1;
+      const line = idea.seam?.flat() ?? linesOf(next.made[mine].frame, next.made[mine].region.faces.flat()[0]);
+      this.ideas.push({ blade: idea, line, wide: reach, takes });
+      yield this.ideas.at(-1)!;
+    }
+  }
+  /** What the search has found so far. */
+  readonly ideas: Idea[] = [];
+
+  /** The place that was found for what a point is on, if it can still be cut there. */
+  private ideaAt(point: Vec3, cuts: Cut[]) {
+    const t = this.bodies.touch(point)?.triangle ?? -1;
+    return this.ideas.find(({ blade: { at }, line, wide, takes }) => {
+      if (!takes[t] || cuts.some((c) => sameSpot(c.at, at, Math.max(wide, wideOf(c.at, c.seam ?? []))))) return false;
+      const [here, there] = this.partsAt([point, [line[0], line[1], line[2]]]);
+      return here === there;
+    });
+  }
+
+  /** The part that each of these points on the surface belongs to since the last run. */
+  partsAt(points: Vec3[]): number[] {
+    if (!this.last) return points.map(() => 0);
+    const { mesh, part } = this.last;
+    const near = points.map((p) => ({ from: this.bodies.touch(p)?.triangle ?? -1, part: 0, least: Infinity }));
+    const wanted = new Set(near.map((n) => n.from));
+    const triangle = new Triangle(), p = new Vector3(), q = new Vector3();
+    for (let t = 0; t < mesh.triangles; t++) {
+      if (part[t] < 0 || !wanted.has(mesh.origin[t])) continue;
+      triangle.set(new Vector3(...mesh.point(mesh.tri[t * 3])), new Vector3(...mesh.point(mesh.tri[t * 3 + 1])), new Vector3(...mesh.point(mesh.tri[t * 3 + 2])));
+      near.forEach((n, i) => {
+        if (n.from !== mesh.origin[t]) return;
+        const d = triangle.closestPointToPoint(p.set(...points[i]), q).distanceToSquared(p);
+        if (d < n.least) [n.least, n.part] = [d, part[t]];
+      });
+    }
+    return near.map((n) => n.part);
+  }
+
+  /** Follows what a point is on in all directions, and picks the place where it comes off as a whole, if it is a limb. */
+  private limbAt(point: Vec3, normal: Vec3, cuts: Cut[]) {
+    const before = cuts.length ? this.make(cuts) : this.uncut;
+    const finder = new LimbFinder(this.solid, this.bodies, (a, b) => before.made.some((m) => crosses(m, a, b)));
+    const whole = before.volumes[this.partAt(before, point)];
+    /** How much of what the point is on comes off with it, as a share. All of it when the cuts do not separate anything. */
+    const share = (...blades: Blade[]) => {
+      const work = this.make([...cuts, ...blades]);
+      if (!blades.every((_, i) => work.made.some((m) => m.cut === cuts.length + i))) return 1;
+      return work.volumes[this.partAt(work, point)] / whole;
+    };
+    const joints = finder.joints(point, normal).sort((a, b) => b.growth - a.growth).slice(0, 7);
+    const off = joints.map((place) => ({ place, share: share(blade(place)) })).sort((a, b) => b.share - a.share);
+    // The largest piece that is clearly a limb, so that tapping a paw takes the whole leg.
+    const limb = off.find((o) => o.place.growth >= 1.8 && o.share < 0.28) ?? off.find((o) => o.place.growth >= 2.4 && o.share < 0.5);
+    return { before, finder, whole, share, off, limb };
+  }
+
   /** Where cuts would go around the parts there are, as lines with three numbers for each point. */
   linesAt(blades: Blade[]): number[][] {
     const { mesh } = this.make(this.last?.cuts ?? []);
     return blades.flatMap((blade) => {
-      const found = slice(mesh, blade, this.solid.size);
+      const found = this.slice(mesh, blade);
       const regions = blade.whole ? found.regions : [regionAt(found, blade.at)].filter((r) => r !== null);
-      return regions.flatMap((r) => r.faces.flat().map((l) => linesOf(found.frame, l.ring)));
+      return regions.flatMap((r) => r.faces.flat().map((l) => linesOf(found.frame, l)));
     });
+  }
+
+  /** The bent surface of a cut that goes through a line on the model, or undefined for a flat one. */
+  private bentOf({ at, normal, seam }: Blade): Frame | undefined {
+    if (!seam) return undefined;
+    const key = `${at} ${normal} ${seam}`;
+    let frame = this.bent.get(key);
+    if (!frame) {
+      if (this.bent.size > 100) this.bent.clear();
+      frame = frameOf(at, normal);
+      let line = seam.map((p) => ({ p, xy: onto(frame!, p) }));
+      if (areaOf(line.flatMap((l) => l.xy)) < 0) line = line.reverse();
+      const ring = line.flatMap((l) => l.xy);
+      // It should leave the model straight through the surface, so it follows the way that the surface faces there.
+      const reach = this.solid.size * 0.008;
+      const slopes = line.map(({ p }, i) => {
+        const a = line[(i + line.length - 1) % line.length].xy, b = line[(i + 1) % line.length].xy;
+        const long = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+        const out: Vec3 = add([0, 0, 0], add(add([0, 0, 0], frame!.u, (b[1] - a[1]) / long), frame!.v, -(b[0] - a[0]) / long));
+        const face = this.bodies.facing(p, reach);
+        const up = dot(face, frame!.n), away = dot(face, out);
+        return Math.min(1.2, Math.max(-1.2, up / Math.max(away, 0.35)));
+      });
+      const smooth = slopes.map((_, i) => {
+        let sum = 0;
+        for (let k = -4; k <= 4; k++) sum += slopes[(i + k + slopes.length * 5) % slopes.length] * (5 - Math.abs(k));
+        return sum / 25;
+      });
+      frame.bend = new Bend(ring, line.map(({ p }) => dot(frame!.n, add(p, frame!.at, -1))), smooth);
+      this.bent.set(key, frame);
+    }
+    return { ...frame, bend: frame.bend!.again() };
+  }
+
+  private slice(mesh: Mesh, blade: Blade) {
+    return slice(mesh, blade, this.solid.size, this.bentOf(blade));
+  }
+
+  private first: Work | null = null;
+  /** The model as it came. */
+  private get uncut() {
+    return (this.first ??= this.make([]));
   }
 
   private partAt({ mesh, partOf }: Work, point: Vec3) {
@@ -277,7 +456,7 @@ export class Split {
       const mesh = this.solid.mesh.copy();
       const made: Made[] = [];
       cuts.forEach((c, i) => {
-        const found = slice(mesh, c, size);
+        const found = this.slice(mesh, c);
         const near = c.whole ? found.regions : [regionAt(found, c.at)].filter((r) => r !== null);
         const regions = near.filter((r) => !skip.some((s) => s.cut === i && sameRegion(r, s, size)));
         cut(mesh, found, regions, made.length);
@@ -342,7 +521,7 @@ export class Split {
           sides: mine.flatMap((r) => sides[r].map(({ up, down }) => ({ up: number[up], down: number[down] }))),
           seams: mine.map((r) => ({
             parts: [...new Set(sides[r].flatMap(({ up, down }) => [number[up], number[down]]))],
-            lines: made[r].region.faces.flat().map((l) => linesOf(made[r].frame, l.ring)),
+            lines: made[r].region.faces.flat().map((l) => linesOf(made[r].frame, l)),
           })),
         };
       }),
@@ -354,18 +533,13 @@ export class Split {
     const positions = new Float32Array(total * 9), normals = new Float32Array(total * 9);
     const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
     const { tri, xyz, origin } = mesh;
-    const { corner, matrix: m } = this.source;
     const whole = this.solid.mesh;
-    const scale = Math.hypot(m[0], m[1], m[2]);
     let volume = 0, out = 0;
-    const work = [0, 0, 0];
     for (const list of [skin, made]) {
       for (const t of list) {
         volume += mesh.under(t) / 6;
         const face = normalOf(mesh, t);
         const o = origin[t];
-        // Faces that are as they were in the file keep its shading; the pieces of cut ones get what is in between.
-        const flipped = o >= 0 && whole.tri[o * 3 + 1] !== corner[o * 3 + 1];
         for (let k = 0; k < 3; k++, out += 3) {
           const v = tri[t * 3 + k];
           for (let a = 0; a < 3; a++) {
@@ -374,28 +548,8 @@ export class Split {
             if (p < min[a]) min[a] = p;
             if (p > max[a]) max[a] = p;
           }
-          let nx = 0, ny = 0, nz = 0;
-          if (o >= 0) {
-            weights(whole, o, xyz, v, work);
-            for (let c = 0; c < 3; c++) {
-              const at = (o * 3 + (flipped && c ? 3 - c : c)) * 3;
-              nx += this.normals[at] * work[c];
-              ny += this.normals[at + 1] * work[c];
-              nz += this.normals[at + 2] * work[c];
-            }
-            const sign = (flipped ? -1 : 1) / scale;
-            [nx, ny, nz] = [
-              (m[0] * nx + m[4] * ny + m[8] * nz) * sign,
-              (m[1] * nx + m[5] * ny + m[9] * nz) * sign,
-              (m[2] * nx + m[6] * ny + m[10] * nz) * sign,
-            ];
-          }
-          const long = Math.hypot(nx, ny, nz);
-          if (long > 0.2) {
-            normals[out] = nx / long;
-            normals[out + 1] = ny / long;
-            normals[out + 2] = nz / long;
-          } else normals.set(face, out);
+          // Faces that are as they were in the file keep its shading; the pieces of cut ones get what is in between.
+          normals.set((o >= 0 && shadeAt(whole, this.source, this.normals, o, xyz.subarray(v * 3, v * 3 + 3), v)) || face, out);
         }
       }
     }
@@ -403,8 +557,27 @@ export class Split {
   }
 }
 
+const blade = ({ at, normal }: Place): Blade => ({ at, normal, whole: false });
+
 /** Whether a straight way between two points goes through a region that was cut. */
-export function crosses({ frame, region }: { frame: Frame; region: { rings: Ring[] } }, a: Vec3, b: Vec3) {
+export function crosses({ frame, region }: { frame: Frame; region: { rings: Ring[] } }, a: Vec3, b: Vec3): boolean {
+  if (frame.bend) {
+    // A straight way can go through a bent cut more than once.
+    const { low, high } = frame.bend, za = dot(frame.n, add(a, frame.at, -1)), zb = dot(frame.n, add(b, frame.at, -1));
+    if (Math.min(za, zb) > high || Math.max(za, zb) < low) return false;
+    const point = (k: number): Vec3 => add(a, add(b, a, -1), k);
+    const steps = 12;
+    let times = 0, before = above(frame, a);
+    for (let i = 1; i <= steps; i++) {
+      const now = above(frame, point(i / steps));
+      if (now >= 0 !== before >= 0) {
+        const [x, y] = onto(frame, point((i - 1 + before / (before - now)) / steps));
+        if (turns(region.rings, x, y) > 0) times++;
+      }
+      before = now;
+    }
+    return times % 2 === 1;
+  }
   const da = dot(frame.n, add(a, frame.at, -1)), db = dot(frame.n, add(b, frame.at, -1));
   if (da >= 0 === db >= 0) return false;
   const k = da / (da - db);
@@ -437,11 +610,9 @@ function through({ tri, xyz }: Mesh, t: number, eye: Vec3, way: Vec3) {
   return (vx * qx + vy * qy + vz * qz) / d;
 }
 
-function linesOf(frame: Frame, ring: number[]) {
+function linesOf(frame: Frame, { ring, rise }: { ring: number[]; rise?: number[] }) {
   const line: number[] = [];
-  for (let i = 0; i < ring.length; i += 2) {
-    for (let k = 0; k < 3; k++) line.push(frame.at[k] + frame.u[k] * ring[i] + frame.v[k] * ring[i + 1]);
-  }
+  for (let i = 0; i < ring.length; i += 2) line.push(...from(frame, ring[i], ring[i + 1], rise?.[i / 2] ?? 0));
   return line;
 }
 
@@ -453,30 +624,6 @@ function normalOf(mesh: Mesh, t: number): Vec3 {
   const n: Vec3 = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
   const long = Math.hypot(...n);
   return long > 0 ? [n[0] / long, n[1] / long, n[2] / long] : [0, 0, 1];
-}
-
-/** How much each corner of a triangle counts for a point on it. */
-function weights(mesh: Mesh, t: number, xyz: Float64Array, v: number, out: number[]) {
-  const a = mesh.tri[t * 3], b = mesh.tri[t * 3 + 1], c = mesh.tri[t * 3 + 2];
-  out[0] = v === a ? 1 : 0;
-  out[1] = v === b ? 1 : 0;
-  out[2] = v === c ? 1 : 0;
-  if (v === a || v === b || v === c) return;
-  const x = mesh.xyz;
-  let uu = 0, uv = 0, vv = 0, pu = 0, pv = 0;
-  for (let k = 0; k < 3; k++) {
-    const u = x[b * 3 + k] - x[a * 3 + k], w = x[c * 3 + k] - x[a * 3 + k], p = xyz[v * 3 + k] - x[a * 3 + k];
-    uu += u * u;
-    uv += u * w;
-    vv += w * w;
-    pu += p * u;
-    pv += p * w;
-  }
-  const d = uu * vv - uv * uv;
-  if (!(d > 0)) return void (out[0] = 1);
-  out[1] = (vv * pu - uv * pv) / d;
-  out[2] = (uu * pv - uv * pu) / d;
-  out[0] = 1 - out[1] - out[2];
 }
 
 /** Which parts meet at each region. Later cuts can leave more than two there. */

@@ -68,6 +68,12 @@ export class LimbFinder {
     return { at: start.middle, normals: [best.normal, [1, 0, 0], [0, 1, 0], [0, 0, 1]] };
   }
 
+  /** The smallest cut through a point inside the model. */
+  narrow(at: Vec3): { at: Vec3; normal: Vec3 } | null {
+    const { normal, area } = this.straighten(at);
+    return area ? { at, normal } : null;
+  }
+
   private around(start: Vec3): Place[] {
     const first = this.straighten(start);
     return first.area ? [1, -1].flatMap((sign) => this.joins(this.trace(first, sign))) : [];

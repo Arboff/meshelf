@@ -1,5 +1,7 @@
 import type { Vec3 } from '../../shared/types.ts';
-import { add, areaOf, boxOf, depthIn, distance, dot, fill, frameOf, from, onto, turns, unit, type Frame, type Ring } from './flat.ts';
+import { Box3, Triangle, Vector3 } from 'three';
+import { drape, innerPoints } from './bend.ts';
+import { add, areaOf, boxOf, depthIn, distance, dot, fill, frameOf, from, onto, riseOf, turns, unit, type Frame, type Ring } from './flat.ts';
 import { after, type Mesh } from './Mesh.ts';
 
 /** Where to cut, in millimetres on the plate. */
@@ -9,6 +11,8 @@ export interface Blade {
   normal: Vec3;
   /** Goes through everything the plane meets, not just the part around the point. */
   whole: boolean;
+  /** A closed line on the model for the cut to go through, instead of being flat. */
+  seam?: Vec3[];
 }
 
 /** One closed line where a plane meets the surface. */
@@ -17,6 +21,8 @@ interface Loop {
   into: number[];
   out: number[];
   ring: Ring;
+  /** How far each point of it is above the plane, for a cut that is not flat. */
+  rise?: number[];
   area: number;
   shell: number;
   /** Runs into a hole in the surface, so it has one point more than it has triangles. */
@@ -38,19 +44,45 @@ export interface Slice {
   regions: Region[];
 }
 
-/** Follows the lines where a plane meets the surface. */
-export function slice(mesh: Mesh, blade: Blade, size: number): Slice {
+/** Makes long triangles near a line smaller, so that a cut through them can bend. */
+function refineAlong(mesh: Mesh, seam: Vec3[]) {
+  const long = seam.reduce((sum, p, i) => sum + distance(p, seam[(i + 1) % seam.length]), 0);
+  const step = long / 110;
+  const points = seam.map((p) => new Vector3(...p));
+  const around = new Box3().setFromPoints(points).expandByScalar(step);
+  const triangle = new Triangle(), box = new Box3(), q = new Vector3();
+  const work: number[] = [];
+  for (let t = 0; t < mesh.triangles; t++) if (!mesh.flat(t) && mesh.longest(t)[1] > step * step) work.push(t);
+  while (work.length) {
+    const t = work.pop()!;
+    const [h, square] = mesh.longest(t);
+    if (square <= step * step) continue;
+    triangle.a.set(...mesh.point(mesh.tri[t * 3]));
+    triangle.b.set(...mesh.point(mesh.tri[t * 3 + 1]));
+    triangle.c.set(...mesh.point(mesh.tri[t * 3 + 2]));
+    if (!box.setFromPoints([triangle.a, triangle.b, triangle.c]).intersectsBox(around)) continue;
+    box.expandByScalar(step);
+    if (!points.some((p) => box.containsPoint(p) && triangle.closestPointToPoint(p, q).distanceTo(p) < step)) continue;
+    const o = mesh.twin[h];
+    work.push(t, ...mesh.halve(h));
+    if (o >= 0) work.push((o / 3) | 0);
+  }
+}
+
+/** Follows the lines where a cut meets the surface. A frame that is not flat has to be passed in. */
+export function slice(mesh: Mesh, blade: Blade, size: number, bent?: Frame): Slice {
+  if (bent?.bend) refineAlong(mesh, blade.seam!);
   const { tri, twin, xyz } = mesh;
-  const n = unit(blade.normal);
+  const n = bent?.n ?? unit(blade.normal);
   const away = new Float64Array(mesh.vertices);
-  const level = dot(n, blade.at);
+  const level = dot(n, bent?.at ?? blade.at);
   // A plane right through a corner or along a flat face has no clear answer, so it moves out of the way a little.
   const least = size * 1e-7;
   const close: number[] = [];
   for (let v = 0; v < mesh.vertices; v++) {
     const d = n[0] * xyz[v * 3] + n[1] * xyz[v * 3 + 1] + n[2] * xyz[v * 3 + 2] - level;
     away[v] = d;
-    if (Math.abs(d) < least * 200) close.push(d);
+    if (!bent && Math.abs(d) < least * 200) close.push(d);
   }
   let shift = 0;
   if (close.some((d) => Math.abs(d) < least)) {
@@ -65,7 +97,17 @@ export function slice(mesh: Mesh, blade: Blade, size: number): Slice {
     shift = Number.isFinite(best) ? best : least * 201;
     for (let v = 0; v < mesh.vertices; v++) away[v] -= shift;
   }
-  const frame = frameOf(add(blade.at, n, shift), n);
+  const frame = bent ?? frameOf(add(blade.at, n, shift), n);
+  const bend = frame.bend;
+  if (bend) {
+    // Only where the bend can be does it matter how far away it is. Corners right on it move to one side a little.
+    const slack = (bend.high - bend.low) * 0.02 + size * 1e-4;
+    for (let v = 0; v < mesh.vertices; v++) {
+      if (away[v] > bend.high + slack || away[v] < bend.low - slack) continue;
+      const d = away[v] - bend.at(...onto(frame, mesh.point(v)));
+      away[v] = Math.abs(d) < size * 1e-5 ? size * 1e-5 : d;
+    }
+  }
 
   // Every crossed triangle has one edge where the line comes in, going down, and one where it leaves, going up.
   const seen = new Uint8Array(mesh.triangles);
@@ -77,20 +119,36 @@ export function slice(mesh: Mesh, blade: Blade, size: number): Slice {
     const up = !a && b ? h : !b && c ? h + 1 : h + 2;
     return [down, up];
   };
-  const crossing = (h: number): [number, number] => {
+  const place = (a: number, b: number, k: number): Vec3 => [
+    xyz[a * 3] + (xyz[b * 3] - xyz[a * 3]) * k,
+    xyz[a * 3 + 1] + (xyz[b * 3 + 1] - xyz[a * 3 + 1]) * k,
+    xyz[a * 3 + 2] + (xyz[b * 3 + 2] - xyz[a * 3 + 2]) * k,
+  ];
+  const crossing = (h: number): [number, number, number] => {
     // Always worked out from the same end, so that both triangles at this edge get the same point.
     let a = tri[h], b = tri[after(h)];
     if (a > b) [a, b] = [b, a];
-    const k = away[a] / (away[a] - away[b]);
-    return onto(frame, [
-      xyz[a * 3] + (xyz[b * 3] - xyz[a * 3]) * k,
-      xyz[a * 3 + 1] + (xyz[b * 3 + 1] - xyz[a * 3 + 1]) * k,
-      xyz[a * 3 + 2] + (xyz[b * 3 + 2] - xyz[a * 3 + 2]) * k,
-    ]);
+    let k = away[a] / (away[a] - away[b]);
+    if (!bend) return [...onto(frame, place(a, b, k)), 0];
+    // Between two corners the bend is not straight, so the exact place is found in a few steps.
+    let low = 0, high = 1, fl = away[a], fh = away[b];
+    for (let i = 0; i < 5; i++) {
+      const p = place(a, b, k), d = dot(n, p) - level - bend.at(...onto(frame, p));
+      if (d >= 0 === fl >= 0) [low, fl, fh] = [k, d, i ? fh / 2 : fh];
+      else [high, fh, fl] = [k, d, i ? fl / 2 : fl];
+      if (!(Math.abs(fl - fh) > 0)) break;
+      k = low + ((high - low) * fl) / (fl - fh);
+    }
+    const p = place(a, b, Math.min(1 - 1e-4, Math.max(1e-4, k)));
+    return [...onto(frame, p), dot(n, p) - level];
   };
   const loops: Loop[] = [];
   const follow = (start: number) => {
-    const into: number[] = [], out: number[] = [], ring: Ring = [];
+    const into: number[] = [], out: number[] = [], ring: Ring = [], rise: number[] = [];
+    const put = ([x, y, z]: [number, number, number]) => {
+      ring.push(x, y);
+      rise.push(z);
+    };
     let t = start, open = false;
     while (!seen[t]) {
       const both = edges(t)!;
@@ -99,14 +157,14 @@ export function slice(mesh: Mesh, blade: Blade, size: number): Slice {
       out.push(both[1]);
       if (into.length === 1 && twin[both[0]] < 0) {
         open = true;
-        ring.push(...crossing(both[0]));
+        put(crossing(both[0]));
       }
-      ring.push(...crossing(both[1]));
+      put(crossing(both[1]));
       const next = twin[both[1]];
       if (next < 0) break;
       t = (next / 3) | 0;
     }
-    loops.push({ into, out, ring, area: areaOf(ring), shell: mesh.shell[start], open });
+    loops.push({ into, out, ring, area: areaOf(ring), shell: mesh.shell[start], open, ...(bend ? { rise } : {}) });
   };
   const crossed: number[] = [];
   for (let t = 0; t < mesh.triangles; t++) if (!mesh.flat(t) && edges(t)) crossed.push(t);
@@ -163,7 +221,8 @@ function regionsOf(loops: Loop[], frame: Frame, size: number): Region[] {
       x += main[i];
       y += main[i + 1];
     }
-    return { faces, rings, area: list.reduce((s, l) => s + l.area, 0), middle: from(frame, (x * 2) / main.length, (y * 2) / main.length) };
+    [x, y] = [(x * 2) / main.length, (y * 2) / main.length];
+    return { faces, rings, area: list.reduce((s, l) => s + l.area, 0), middle: from(frame, x, y, riseOf(frame, x, y)) };
   });
 }
 
@@ -211,10 +270,10 @@ export function cut(mesh: Mesh, { frame }: Slice, regions: Region[], first: numb
     for (const loops of region.faces) {
       const cap = { region: first + i, loops, low: [] as number[][], high: [] as number[][], shell: loops[0].shell };
       caps.push(cap);
-      for (const { into, out, ring, open } of loops) {
+      for (const { into, out, ring, rise, open } of loops) {
         const low: number[] = [], high: number[] = [];
         for (let i = 0; i < ring.length; i += 2) {
-          const p = from(frame, ring[i], ring[i + 1]);
+          const p = from(frame, ring[i], ring[i + 1], rise?.[i / 2] ?? 0);
           low.push(mesh.addVertex(p));
           high.push(mesh.addVertex(p));
         }
@@ -243,8 +302,15 @@ export function cut(mesh: Mesh, { frame }: Slice, regions: Region[], first: numb
     }
   }
   for (const { region, loops, low, high, shell: of } of caps) {
-    const made = fill(loops.map((l) => l.ring));
+    const rings = loops.map((l) => l.ring);
+    const inner = frame.bend ? innerPoints(rings, []) : [];
+    const made = frame.bend ? drape(rings, inner) : fill(rings);
     const a = low.flat(), b = high.flat();
+    for (let i = 0; i < inner.length; i += 2) {
+      const p = from(frame, inner[i], inner[i + 1], riseOf(frame, inner[i], inner[i + 1]));
+      a.push(mesh.addVertex(p));
+      b.push(mesh.addVertex(p));
+    }
     for (let i = 0; i < made.length; i += 3) {
       pieces.push(mesh.addTriangle(a[made[i]], a[made[i + 1]], a[made[i + 2]], -1, region * 2 + 1, of));
       pieces.push(mesh.addTriangle(b[made[i]], b[made[i + 2]], b[made[i + 1]], -1, region * 2 + 2, of));

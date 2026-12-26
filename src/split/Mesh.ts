@@ -98,6 +98,44 @@ export class Mesh {
   point(v: number): Vec3 {
     return [this.xyz[v * 3], this.xyz[v * 3 + 1], this.xyz[v * 3 + 2]];
   }
+  /** Puts a new point in the middle of an edge, which makes two triangles of each one next to it. Returns those that are new. */
+  halve(h: number): number[] {
+    const o = this.twin[h], made: number[] = [];
+    const a = this.tri[h], b = this.tri[after(h)];
+    const p = this.point(a), q = this.point(b);
+    const m = this.addVertex([(p[0] + q[0]) / 2, (p[1] + q[1]) / 2, (p[2] + q[2]) / 2]);
+    const pair = (x: number, y: number) => {
+      this.twin[x] = y;
+      if (y >= 0) this.twin[y] = x;
+    };
+    const split = (e: number, end: number) => {
+      const t = (e / 3) | 0, f = after(e), beyond = this.twin[f];
+      const n = this.addTriangle(m, end, this.tri[after(f)], this.origin[t], this.tag[t], this.shell[t]) * 3;
+      this.tri[f] = m;
+      pair(n + 1, beyond);
+      pair(n + 2, f);
+      made.push(n / 3);
+      return n;
+    };
+    const n = split(h, b);
+    if (o >= 0) {
+      const u = split(o, a);
+      pair(o, n);
+      pair(h, u);
+    }
+    return made;
+  }
+  /** The longest edge of a triangle, and its length squared. */
+  longest(t: number): [number, number] {
+    let best = -1, most = -1;
+    for (let k = 0; k < 3; k++) {
+      const h = t * 3 + k, a = this.tri[h] * 3, b = this.tri[after(h)] * 3, x = this.xyz;
+      const long = (x[a] - x[b]) ** 2 + (x[a + 1] - x[b + 1]) ** 2 + (x[a + 2] - x[b + 2]) ** 2;
+      if (long > most) [most, best] = [long, h];
+    }
+    return [best, most];
+  }
+
   /** Exporters leave triangles squashed to a line where a shape comes to a point; they join nothing. */
   flat(t: number) {
     const a = this.tri[t * 3], b = this.tri[t * 3 + 1], c = this.tri[t * 3 + 2];

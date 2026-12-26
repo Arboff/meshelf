@@ -1,7 +1,7 @@
 import { Box3, DoubleSide, Line3, Matrix4, Ray, Triangle, Vector3 } from 'three';
 import { ExtendedTriangle, type MeshBVH } from 'three-mesh-bvh';
 import type { Vec3 } from '../../shared/types.ts';
-import { add, unit } from './flat.ts';
+import { add, cross, unit } from './flat.ts';
 import type { Mesh, Solid } from './Mesh.ts';
 
 /** A place where two separate bodies of a model touch, as a triangle and a point on each. */
@@ -221,6 +221,25 @@ export class Bodies {
     const scale = this.toPlate.getMaxScaleOnAxis();
     const hit = this.bvh.closestPointToPoint(new Vector3(...at).applyMatrix4(this.toFile), {} as never, 0, most / scale);
     return hit ? Math.min(most, hit.distance * scale) : most;
+  }
+
+  /** The nearest place on the surface: its triangle in the file, and the point. */
+  touch(at: Vec3): { triangle: number; at: Vec3 } | null {
+    const hit = this.bvh.closestPointToPoint(new Vector3(...at).applyMatrix4(this.toFile));
+    return hit ? { triangle: hit.faceIndex, at: this.place(hit.point) } : null;
+  }
+
+  /** Which way the surface faces around a point. On an edge or in a crease that is halfway between its two sides. */
+  facing(at: Vec3, reach: number): Vec3 {
+    let sum: Vec3 = [0, 0, 0];
+    for (const way of [[0, 0, 0], [1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1], [1, 1, -1], [1, -1, 1], [-1, 1, 1], [-1, -1, -1]] as Vec3[]) {
+      const found = this.touch(add(at, way, reach * 0.577));
+      if (!found) continue;
+      const [a, b, c] = [0, 1, 2].map((k) => this.solid.mesh.point(this.solid.mesh.tri[found.triangle * 3 + k]));
+      const n = cross(add(b, a, -1), add(c, a, -1)), long = Math.hypot(...n);
+      if (long > 0) sum = add(sum, n, 1 / long);
+    }
+    return unit(sum);
   }
 
   /** All surfaces on a line through the model, nearest first. `out` tells whether it leaves the solid there. */

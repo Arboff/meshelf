@@ -40,14 +40,15 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
   app.decorateRequest('sid', null);
   app.decorateRequest('seesPrivate', false);
 
+  const rules =
+    "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; " +
+    "connect-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
   app.addHook('onRequest', async (request, reply) => {
     reply.headers({
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'no-referrer',
-      'Content-Security-Policy':
-        "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; " +
-        "connect-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+      'Content-Security-Policy': rules,
     });
     const url = request.url.split('?')[0];
     if (!url.startsWith('/api/')) return;
@@ -348,6 +349,8 @@ export function buildApp(options: { store: Store; auth: Auth; maxBytes: number; 
     setHeaders: (reply, file) => {
       const hashed = file.includes(`${path.sep}assets${path.sep}`);
       reply.header('Cache-Control', hashed ? 'public, max-age=31536000, immutable' : 'no-cache');
+      // Cutting models apart uses WebAssembly. Only the worker that does it may, and the page itself may not.
+      if (path.basename(file).startsWith('split.worker')) reply.header('Content-Security-Policy', `${rules}; script-src 'self' 'wasm-unsafe-eval'`);
     },
   });
   app.setNotFoundHandler((request, reply) => {

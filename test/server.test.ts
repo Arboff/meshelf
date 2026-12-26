@@ -402,6 +402,10 @@ test('cuts are saved with the model, follow its size and stay out of shared link
   const large = (await call('PATCH', `/api/models/${id}`, { cookie, body: { scale: [2, 2, 2] } })).json<Model>();
   assert.deepEqual(large.split!.cuts[0].at, [2, 4, 6]);
   assert.equal(large.split!.gap, 0.2);
+  const seam = Array.from({ length: 8 }, (_, i) => [i, 0, 0]);
+  const curved = (points: unknown) => save({ pegs: true, gap: 0.2, cuts: [{ ...cut, seam: points }] });
+  assert.deepEqual((await curved(seam)).json<Model>().split!.cuts[0].seam, seam);
+  for (const wrong of [5, seam.slice(1), Array(401).fill([0, 0, 0]), [...seam, [1, 2]], [...seam, [1, 2, 'x']]]) assert.equal((await curved(wrong)).status, 400);
   const { token } = (await call('POST', `/api/models/${id}/share`, { cookie })).json().share;
   assert.equal('split' in (await call('GET', `/api/shared/${token}`)).json().model, false);
   for (const wrong of [5, {}, { pegs: true, gap: 9, cuts: [] }, { pegs: true, gap: 0.2, cuts: [{ ...cut, normal: [0, 0, 0] }] }, { pegs: true, gap: 0.2, cuts: [{ ...cut, at: [1, 2] }] }, { pegs: true, gap: 0.2, cuts: Array(201).fill(cut) }]) {

@@ -1,4 +1,4 @@
-import { ArrowDownUp, Check, FileArchive, Move3d, PenLine, Scissors, SquareSplitHorizontal, Trash2, X } from 'lucide-react';
+import { ArrowDownUp, Check, FileArchive, Move3d, Scissors, Slice, Spline, SquareSplitHorizontal, Trash2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { MM_PER, type Model, type SplitCut, type SplitPlan, type Vec3 } from '../../shared/types.ts';
 import { add } from '../split/flat.ts';
@@ -26,12 +26,22 @@ const REACHES = [
   { id: 'whole', label: 'Right through' },
   { id: 'here', label: 'Only at the dot' },
 ] as const;
-const HINTS: Record<SplitTool, () => { text: string; more?: string }> = {
+const LINES = [
+  { id: 'straight', label: 'Straight' },
+  { id: 'shape', label: 'Along the shape' },
+] as const;
+/** `dots` is true while there is a seam on the stage that can be moved. */
+const HINTS: Record<SplitTool, (dots: boolean) => { text: string; more?: string }> = {
   limb: () => ({ text: `${TOUCH.matches ? 'Tap' : 'Click'} a leg, an arm or anything that sticks out` }),
+  seam: (dots) => ({
+    text: dots ? 'Drag a dot, or draw another line' : 'Draw where it should come apart',
+    more: dots ? 'Drag next to the model to turn it' : 'The line finds the crease and goes around',
+  }),
   draw: () => ({ text: 'Draw a line across the part to cut', more: `Turn the model with ${TOUCH.matches ? 'two fingers' : 'the right mouse button'}` }),
 };
 const MISSES: Record<SplitTool, string> = {
   limb: 'There is nothing to cut off there.',
+  seam: 'Nothing would come off there. Draw along the place where a part should come off, from one side of it to the other.',
   draw: 'Draw a line right across the part, from one side to the other.',
 };
 
@@ -51,7 +61,7 @@ export default function SplitRoom({ model, viewer, ready, loadedAt, unit, displa
   onSize: () => void;
 }) {
   const [tool, setTool] = useState<SplitTool | null>('limb');
-  const [{ shown, problem }, setState] = useState<SplitState>({ shown: null, problem: '' });
+  const [{ shown, problem, ideas }, setState] = useState<SplitState>({ shown: null, problem: '', ideas: { count: 0, looking: true } });
   const [selected, setSelected] = useState<string | null>(null);
   /** Whether the plane of the selected cut is out, to be moved by hand. */
   const [moving, setMoving] = useState(false);
@@ -90,8 +100,10 @@ export default function SplitRoom({ model, viewer, ready, loadedAt, unit, displa
     setTool(next);
     if (next) setMoving(false);
   };
-  const grabbed = moving && plan.cuts.some((c) => c.id === selected) ? selected : null;
-  const adjust = useRef<(place: Pick<SplitCut, 'at' | 'normal'>) => void>(() => {});
+  // A seam has its dots out for as long as seams can be drawn.
+  const chosen = plan.cuts.find((c) => c.id === selected);
+  const grabbed = chosen && (chosen.seam ? tool === 'seam' : moving) ? chosen.id : null;
+  const adjust = useRef<(place: Pick<SplitCut, 'at' | 'normal' | 'seam'>) => void>(() => {});
   adjust.current = (place) => {
     if (grabbed) saveSoon(change(grabbed, place));
   };
@@ -123,9 +135,10 @@ export default function SplitRoom({ model, viewer, ready, loadedAt, unit, displa
   useEffect(() => splitter.current?.paintColor(model.color), [model.color]);
   useEffect(() => splitter.current?.setTool(tool), [tool]);
   useEffect(() => splitter.current?.setDisplay(display), [display]);
-  // A plane is moved through the model as a whole.
-  useEffect(() => splitter.current?.setApart(apart && !grabbed), [apart, grabbed]);
-  useEffect(() => splitter.current?.adjust(grabbed), [grabbed]);
+  // A plane is moved through the model as a whole, and a seam is drawn on all of it.
+  const whole = grabbed !== null || tool === 'seam';
+  useEffect(() => splitter.current?.setApart(apart && !whole), [apart, whole]);
+  useEffect(() => splitter.current?.adjust(grabbed), [grabbed, chosen?.seam !== undefined]);
   const place = model.orientation.join();
   useEffect(() => {
     if (!ready) return;
@@ -157,7 +170,7 @@ export default function SplitRoom({ model, viewer, ready, loadedAt, unit, displa
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.key === 'Escape') {
         setTool(null);
-        if (grabbed) setMoving(false);
+        if (moving) setMoving(false);
         else select(null);
       } else if (event.key.toLowerCase() === 'f') viewer.current?.fit();
       else if ((event.key === 'Delete' || event.key === 'Backspace') && selected) remove(selected);
@@ -174,6 +187,14 @@ export default function SplitRoom({ model, viewer, ready, loadedAt, unit, displa
     setTool(null);
     select(cut.id);
     setMoving(true);
+  };
+
+  const cutAll = () => {
+    const cuts = splitter.current!.all();
+    save({ ...plan, cuts: [...plan.cuts, ...cuts] });
+    select(null);
+    setTool(null);
+    toast(cuts.length === 1 ? 'One cut made.' : `${cuts.length} cuts made.`, undo(plan));
   };
 
   const downloadParts = async () => {
@@ -197,12 +218,23 @@ export default function SplitRoom({ model, viewer, ready, loadedAt, unit, displa
     const i = shown?.plan.cuts.findIndex((c) => c.id === cut) ?? -1;
     return i < 0 ? null : shown!.cuts[i];
   };
-  const hint = tool && !problem ? HINTS[tool]() : null;
+  const hint = tool && !problem ? HINTS[tool](grabbed !== null) : null;
+  const suggestions = ideas.count > 0 && (
+    <div className="ideas" role="status">
+      <p>
+        <b>{plan.cuts.length ? `${ideas.count} more good ${ideas.count === 1 ? 'place' : 'places'} to cut` : `${ideas.count} good ${ideas.count === 1 ? 'place' : 'places'} to cut`}</b>
+        {ideas.looking ? 'Still looking for more.' : `They follow creases, so the seams hardly show. ${TOUCH.matches ? 'Tap' : 'Click'} a plus on the model to take one.`}
+      </p>
+      <button type="button" className="button small" onClick={cutAll}>
+        <Scissors /> {ideas.count === 1 ? 'Cut there' : `Cut all ${ideas.count}`}
+      </button>
+    </div>
+  );
 
   return (
     <>
       <div className="stage over" ref={stage}>
-        {grabbed && (
+        {grabbed && !tool && (
           <div className="stage-hint" role="status">
             <span>
               Move and tilt the plane
@@ -229,9 +261,13 @@ export default function SplitRoom({ model, viewer, ready, loadedAt, unit, displa
             <Scissors />
             <span>Limb</span>
           </button>
-          <button type="button" disabled={!shown} aria-pressed={tool === 'draw'} title="Cut along a line you draw" onClick={() => chooseTool(tool === 'draw' ? null : 'draw')}>
-            <PenLine />
-            <span>Draw</span>
+          <button type="button" disabled={!shown} aria-pressed={tool === 'seam'} title="Draw a seam that follows the shape of the model" onClick={() => chooseTool(tool === 'seam' ? null : 'seam')}>
+            <Spline />
+            <span>Seam</span>
+          </button>
+          <button type="button" disabled={!shown} aria-pressed={tool === 'draw'} title="Cut straight through along a line you draw" onClick={() => chooseTool(tool === 'draw' ? null : 'draw')}>
+            <Slice />
+            <span>Knife</span>
           </button>
           <button type="button" disabled={!shown} title="Put a plane through the model and move it to where you want the cut" onClick={addPlane}>
             <SquareSplitHorizontal />
@@ -255,21 +291,25 @@ export default function SplitRoom({ model, viewer, ready, loadedAt, unit, displa
                 matching hole on the other.
               </p>
               <p>Download all parts as STL files when you are done.</p>
+              {suggestions || (!problem && <p className="hint" role="status">{ideas.looking ? 'Looking for good places to cut.' : 'Nothing stands out to cut off. Draw your own line with Seam or Knife.'}</p>)}
             </div>
           ) : (
             <>
               <Segments
                 label="Show the parts"
-                value={apart && !grabbed ? 'apart' : 'together'}
+                value={apart && !whole ? 'apart' : 'together'}
                 options={[
                   { id: 'apart', label: 'Apart' },
                   { id: 'together', label: 'Together' },
                 ]}
                 onChange={(value) => {
                   setApart(value === 'apart');
-                  if (value === 'apart') setMoving(false);
+                  if (value !== 'apart') return;
+                  setMoving(false);
+                  if (tool === 'seam') setTool(null);
                 }}
               />
+              {suggestions}
               <ul className="measures">
                 {plan.cuts.map((cut, i) => {
                   const on = cut.id === selected;
@@ -296,8 +336,15 @@ export default function SplitRoom({ model, viewer, ready, loadedAt, unit, displa
                           splitter={splitter}
                           moving={grabbed === cut.id}
                           onGrab={(on) => {
+                            if (cut.seam) return setTool(on ? 'seam' : null);
                             setMoving(on);
                             if (on) setTool(null);
+                          }}
+                          onLine={async (along) => {
+                            if (!along) return save(change(cut.id, { seam: undefined }));
+                            const better = await splitter.current!.hide(cut).catch(() => null);
+                            if (better) save({ ...newest(), cuts: newest().cuts.map((c) => (c.id === cut.id ? { ...c, ...better } : c)) });
+                            else toast('There is no crease close to this cut. Draw a line with Seam instead.');
                           }}
                           onMove={(at) => saveSoon(change(cut.id, { at }))}
                           onTurn={(normal) => save(change(cut.id, { normal }))}
@@ -379,16 +426,18 @@ const NOTES = {
   crumb: 'Next to nothing would come off here. Move it, or remove it.',
 };
 
-function CutEditor({ cut, info, pegs, mm, unit, splitter, moving, onGrab, onMove, onTurn, onReach, onSwap }: {
+function CutEditor({ cut, info, pegs, mm, unit, splitter, moving, onGrab, onLine, onMove, onTurn, onReach, onSwap }: {
   cut: SplitCut;
   info: NonNullable<SplitState['shown']>['cuts'][number] | null;
   pegs: boolean;
   mm: number;
   unit: DisplayUnit;
   splitter: React.RefObject<Splitter | null>;
-  /** Whether the plane is out on the stage. */
+  /** Whether the plane, or the dots on the seam, are out on the stage. */
   moving: boolean;
   onGrab: (on: boolean) => void;
+  /** Whether it should follow the shape of the model, or go straight on. */
+  onLine: (along: boolean) => Promise<void> | void;
   onMove: (at: Vec3) => void;
   onTurn: (normal: Vec3) => void;
   onReach: (whole: boolean) => void;
@@ -409,19 +458,32 @@ function CutEditor({ cut, info, pegs, mm, unit, splitter, moving, onGrab, onMove
     : !info.peg ? 'Too thin for a peg. Glue these parts together.'
     : cut.peg && info.peg !== cut.peg ? 'The peg only fits on this side.'
     : null);
+  const [looking, setLooking] = useState(false);
   return (
     <div className="cut-editor">
+      {!cut.whole && (
+        <Segments
+          label="Seam"
+          value={cut.seam || looking ? 'shape' : 'straight'}
+          options={LINES}
+          onChange={async (line) => {
+            setLooking(line === 'shape');
+            await onLine(line === 'shape');
+            setLooking(false);
+          }}
+        />
+      )}
       <button type="button" className="button small" aria-pressed={moving} onClick={() => onGrab(!moving)}>
-        <Move3d /> Move and tilt by hand
+        {cut.seam ? <Spline /> : <Move3d />} {cut.seam ? 'Move the line by hand' : 'Move and tilt by hand'}
       </button>
-      {(moving || cut.whole) && (
+      {!cut.seam && (moving || cut.whole) && (
         <>
           {/* None of them is chosen while the plane stands at an angle. */}
           <Segments label="Direction" value={String(axis) as '0' | '1' | '2'} options={AXES} onChange={(next) => onTurn(splitter.current!.facing(Number(next)))} />
           <Segments label="How far it cuts" value={cut.whole ? 'whole' : 'here'} options={REACHES} onChange={(to) => onReach(to === 'whole')} />
         </>
       )}
-      <label className="slider">
+      {!cut.seam && <label className="slider">
         <span>
           Move <b>{`${moved > 0.005 ? '+' : ''}${length(Math.abs(moved) < 0.005 ? 0 : moved, unit)}`}</b>
         </span>
@@ -434,7 +496,7 @@ function CutEditor({ cut, info, pegs, mm, unit, splitter, moving, onGrab, onMove
           style={{ '--at': `${((moved - least) / (most - least)) * 100}%` } as React.CSSProperties}
           onChange={(event) => onMove(add(start.at, cut.normal, Number(event.target.value) / mm))}
         />
-      </label>
+      </label>}
       {note && <p className="hint">{note}</p>}
       {info?.peg && (
         <button type="button" className="button small" onClick={() => onSwap(info.peg === 'up' ? 'down' : 'up')}>

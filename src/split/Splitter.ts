@@ -1,4 +1,4 @@
-import { Matrix4, Quaternion, Vector3 } from 'three';
+import { Group, Matrix4, Quaternion, Vector3 } from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
 import type { SplitCut, SplitPlan, Vec3 } from '../../shared/types.ts';
 import { part } from '../update.ts';
@@ -7,17 +7,21 @@ import { Handles } from '../viewer/Handles.ts';
 import type { Point } from '../viewer/overlay.ts';
 import type { Guest, Viewer } from '../viewer/Viewer.ts';
 import type { Blade } from './cut.ts';
-import { add, dot, frameOf, moved, unit } from './flat.ts';
+import { Dots } from './Dots.ts';
+import { add, dot, frameOf, moved, sameSpot, unit, wideOf } from './flat.ts';
 import { PartsShow } from './PartsShow.ts';
 import type { Cut, CutResult, Result } from './Split.ts';
 import type { SplitReply, SplitRequest } from './split.worker.ts';
+import { Thread } from './Thread.ts';
 
-export type SplitTool = 'limb' | 'draw';
+export type SplitTool = 'limb' | 'seam' | 'draw';
 
 export interface SplitState {
   /** What is on screen now, and the plan it was made from. Null until the model is ready. */
   shown: { plan: SplitPlan; cuts: Pick<CutResult, 'state' | 'peg' | 'sides'>[]; spans: number[]; parts: Vec3[] } | null;
   problem: string;
+  /** Good places that were found and are not cut yet, and whether there may be more. */
+  ideas: { count: number; looking: boolean };
 }
 
 interface Events {
@@ -26,12 +30,17 @@ interface Events {
   onCut(cuts: SplitCut[]): void;
   onMiss(tool: SplitTool): void;
   /** The plane of the selected cut was dragged somewhere else. */
-  onAdjust(cut: Pick<SplitCut, 'at' | 'normal'>): void;
+  onAdjust(cut: Pick<SplitCut, 'at' | 'normal' | 'seam'>): void;
 }
+type Suggested = NonNullable<Extract<SplitReply, { type: 'idea' }>['idea']>;
 type Found = Extract<SplitReply, { type: 'found' }>['found'];
 type Ask<T> = T extends { job: number } ? Omit<T, 'job'> : never;
 
 const LINE = { samples: 90, dark: 'rgba(12,34,30,0.75)' };
+/** How far a drawn line may be from the crease it is meant for, and the size of the badge on a suggestion, in pixels. */
+const NEAR = { mouse: 16, touch: 26 };
+const BADGE = 11;
+const fingers = () => matchMedia('(pointer: coarse)').matches;
 /** Looking for a limb under the pointer stops when it takes longer than this, in milliseconds. */
 const SLOW = 450;
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -40,12 +49,13 @@ const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) =>
 export class Splitter implements Guest {
   cursor = '';
   draws = false;
+  readonly group = new Group();
   private viewer: Viewer;
   private events: Events;
   private worker: Worker | null = null;
   private jobs = new Map<number, { resolve: (reply: SplitReply) => void; reject: (error: Error) => void }>();
   private job = 0;
-  private state: SplitState = { shown: null, problem: '' };
+  private state: SplitState = { shown: null, problem: '', ideas: { count: 0, looking: true } };
   private show: PartsShow | null = null;
   private tool: SplitTool | null = null;
   private wanted: SplitPlan | null = null;
@@ -56,6 +66,16 @@ export class Splitter implements Guest {
   private display = 'solid';
   /** The plane of the selected cut with its handles, while it is being moved. */
   private plane: { id: string; whole: boolean; handles: Handles; at: Vector3; turn: Quaternion; radius: number; held: boolean } | null = null;
+  /** The dots on the selected seam, while it can be moved, and where they were moved to. */
+  private dots: { id: string; dots: Dots; from: Vec3[]; moved: Blade | null; busy: boolean; next: Vec3 | null } | null = null;
+  /** Good places for cuts, with a line for each and the badge that can be clicked. */
+  private ideas: { idea: Suggested; thread: Thread; badge: Point | null }[] = [];
+  private lit: Suggested | null = null;
+  /** The line on the model that is being drawn, moved or cut along. */
+  private thread = new Thread();
+  private drawn: { last: Point; first: Point; line: Vec3[]; busy: boolean; late: boolean } | null = null;
+  /** How large a pixel is on the model, in millimetres. */
+  private pixel = 1;
   /** From the file's own units to millimetres on the plate. */
   private matrix: number[] = [];
   private size: Vec3 = [1, 1, 1];
@@ -72,6 +92,7 @@ export class Splitter implements Guest {
   constructor(viewer: Viewer, events: Events) {
     this.viewer = viewer;
     this.events = events;
+    this.group.add(this.thread.group);
   }
 
   private tell(patch: Partial<SplitState>) {
@@ -96,6 +117,7 @@ export class Splitter implements Guest {
       else void part(() => Promise.reject(new Error())).catch(fail);
     };
     worker.onmessage = ({ data }: MessageEvent<SplitReply>) => {
+      if (data.type === 'idea') return this.suggest(data.idea);
       const job = this.jobs.get(data.job);
       this.jobs.delete(data.job);
       if (data.type !== 'error') return job?.resolve(data);
@@ -106,18 +128,20 @@ export class Splitter implements Guest {
     this.size = shape.size.toArray();
     this.hover = null;
     this.slow = false;
+    this.forget();
     const { positions, corner, vertexCorner, matrix } = shape;
     const bvh = MeshBVH.serialize(solid.bvh, { cloneBuffers: false });
     worker.postMessage({ type: 'open', positions, corner, vertexCorner, matrix, normals: solid.normals, bvh } satisfies SplitRequest);
     this.viewer.setGuest(this);
-    this.tell({ problem: '' });
+    this.tell({ problem: '', ideas: { count: 0, looking: true } });
     if (this.plane) this.adjust(this.plane.id);
+    if (this.dots) this.adjust(this.dots.id);
     if (this.wanted) this.build(this.wanted);
   }
 
   private fail(problem: string) {
     this.close(new Error(problem));
-    this.tell({ problem });
+    this.tell({ problem, ideas: { ...this.state.ideas, looking: false } });
   }
 
   private close(reason: Error) {
@@ -144,12 +168,21 @@ export class Splitter implements Guest {
     normal: unit(add(moved(this.matrix, c.normal), moved(this.matrix, [0, 0, 0]), -1)),
     whole: c.whole === true,
     swap: c.peg,
+    seam: c.seam?.map((p) => moved(this.matrix, p)),
   });
 
-  private toFile({ at, normal, whole }: Blade): SplitCut {
+  private toFile({ at, normal, whole, seam }: Blade): SplitCut {
     const m = this.matrix, scale = m[0] ** 2 + m[1] ** 2 + m[2] ** 2;
     const back = (v: Vec3): Vec3 => [0, 4, 8].map((c) => (m[c] * v[0] + m[c + 1] * v[1] + m[c + 2] * v[2]) / scale) as Vec3;
-    return { id: newId(), at: back(add(at, [m[12], m[13], m[14]], -1)), normal: unit(back(normal)), ...(whole ? { whole: true } : {}) };
+    const place = (p: Vec3) => back(add(p, [m[12], m[13], m[14]], -1));
+    return {
+      id: newId(),
+      at: place(at),
+      normal: unit(back(normal)),
+      ...(whole ? { whole: true } : {}),
+      // A seam has many points, and none of them needs all of its digits.
+      ...(seam ? { seam: seam.map((p) => place(p).map((v) => Number(v.toPrecision(7))) as Vec3) } : {}),
+    };
   }
 
   /** Makes the cuts of a plan. While it is busy only the newest plan waits. */
@@ -160,9 +193,13 @@ export class Splitter implements Guest {
     this.building = true;
     this.hover = null;
     this.ask<'built'>({ type: 'build', cuts: plan.cuts.map(this.toPlate), pegs: plan.pegs, gap: plan.gap }).then(
-      ({ result }) => {
+      ({ result, ideas }) => {
         this.building = false;
         if (this.gone) return;
+        ideas.forEach((part, i) => {
+          if (this.ideas[i]) this.ideas[i].idea.part = part;
+        });
+        if (!this.drawn && this.dots?.dots.held == null) this.thread.clear();
         this.stage(plan, result);
         if (this.wanted !== plan) this.build(this.wanted!);
         else this.look();
@@ -199,6 +236,7 @@ export class Splitter implements Guest {
       }
     }
     this.tell({
+      ideas: { ...this.state.ideas, count: this.left(plan).length },
       shown: {
         plan,
         cuts: result.cuts.map(({ state, peg, sides }) => ({ state, peg, sides })),
@@ -253,21 +291,16 @@ export class Splitter implements Guest {
     this.viewer.invalidate();
   }
 
-  mesh(strength: number) {
-    this.show?.setStrength(strength);
-  }
-
   // --- Moving a cut by hand --------------------------------------------------------
 
-  /** Shows the plane of a cut with handles, or puts it away. */
+  /** Shows the plane of a cut with handles, or the dots on its seam, or puts them away. */
   adjust(id: string | null) {
-    if (this.plane) {
-      this.viewer.setDragging(null);
-      this.plane.handles.dispose();
-      this.plane = null;
-    }
+    if (this.plane || this.dots) this.viewer.setDragging(null);
+    this.plane?.handles.dispose();
+    this.plane = this.dots = null;
     const cut = this.wanted?.cuts.find((c) => c.id === id);
     if (!cut) return;
+    if (cut.seam) return this.dot(cut);
     const color = '#ffffff';
     const handles = new Handles([{ kind: 'ring', axis: 0, color }, { kind: 'ring', axis: 1, color }, { kind: 'arrow', axis: 2, color }, { kind: 'knob', axis: 2, color }], true);
     const plane = { id: cut.id, whole: false, handles, at: new Vector3(), turn: new Quaternion(), radius: 0, held: false };
@@ -304,8 +337,75 @@ export class Splitter implements Guest {
     });
   }
 
-  /** Keeps the plane where its cut is, however that was changed. */
+  /** Shows dots on a seam. Dragging one pulls the line along, and it is cut again once the dot is let go. */
+  private dot({ id }: SplitCut) {
+    const dots = new Dots();
+    const own = { id, dots, from: [] as Vec3[], moved: null as Blade | null, busy: false, next: null as Vec3 | null };
+    this.dots = own;
+    this.follow();
+    let index = 0;
+    const pull = () => {
+      const to = own.next;
+      if (!to || own.busy) return;
+      own.next = null;
+      own.busy = true;
+      this.ask<'found'>({ type: 'pull', seam: own.from, index, to }).then(
+        ({ found }) => {
+          own.busy = false;
+          if (this.dots !== own) return;
+          if (found) {
+            own.moved = found.blades[0];
+            this.thread.set(own.moved.seam!.flat(), true);
+            this.viewer.invalidate();
+          }
+          if (own.next) pull();
+          else if (dots.held === null) done();
+        },
+        () => {},
+      );
+    };
+    const done = () => {
+      const { moved: blade } = own;
+      own.moved = null;
+      if (!blade) return this.follow();
+      dots.set(blade.seam!);
+      const { at, normal, seam } = this.toFile(blade);
+      this.events.onAdjust({ at, normal, seam });
+    };
+    this.viewer.setDragging({
+      handles: dots,
+      onGrab: () => {
+        const cut = this.wanted?.cuts.find((c) => c.id === id);
+        if (cut?.seam) own.from = this.toPlate(cut).seam!;
+        this.show?.select(-1);
+        this.thread.set(own.from.flat(), true);
+      },
+      onDrag: () => {
+        const at = dots.ray && this.viewer.meet(dots.ray);
+        if (!at || dots.held === null) return;
+        index = dots.held;
+        dots.at = own.next = at;
+        this.viewer.invalidate();
+        pull();
+      },
+      onDrop: () => {
+        if (!own.busy && !own.next) done();
+      },
+    });
+  }
+
+  /** How far a line may be off, in millimetres. */
+  private reachOf() {
+    const size = Math.hypot(...this.size);
+    return Math.min(size * 0.08, Math.max(size * 0.012, (fingers() ? NEAR.touch : NEAR.mouse) * this.pixel));
+  }
+
+  /** Keeps the plane or the dots where their cut is, however that was changed. */
   private follow() {
+    if (this.dots && this.dots.dots.held === null && !this.dots.moved) {
+      const own = this.wanted?.cuts.find((c) => c.id === this.dots!.id);
+      if (own?.seam) this.dots.dots.set(this.toPlate(own).seam!);
+    }
     const { plane } = this, cut = this.wanted?.cuts.find((c) => c.id === plane?.id);
     if (!plane || !cut || plane.held) return;
     const { at, normal, whole } = this.toPlate(cut);
@@ -332,10 +432,80 @@ export class Splitter implements Guest {
 
   setTool(tool: SplitTool | null) {
     this.tool = tool;
-    this.draws = tool === 'draw';
+    this.draws = tool === 'draw' || tool === 'seam';
     this.cursor = tool ? 'crosshair' : '';
-    this.hover = this.line = this.pointer = null;
+    this.hover = this.line = this.pointer = this.drawn = null;
     this.viewer.setGuest(this);
+  }
+
+  // --- Suggestions -----------------------------------------------------------------
+
+  private suggest(idea: Suggested | null) {
+    if (!idea) return this.tell({ ideas: { ...this.state.ideas, looking: false } });
+    const thread = new Thread(true);
+    thread.set(idea.line, true);
+    this.group.add(thread.group);
+    this.ideas.push({ idea, thread, badge: null });
+    this.tell({ ideas: { looking: true, count: this.left(this.wanted).length } });
+    this.viewer.invalidate();
+  }
+
+  private forget() {
+    for (const { thread } of this.ideas) {
+      this.group.remove(thread.group);
+      thread.dispose();
+    }
+    this.ideas = [];
+    this.lit = null;
+    this.thread.clear();
+  }
+
+  /** The suggestions that no cut has been made at. */
+  private left(plan: SplitPlan | null) {
+    const cuts = plan?.cuts.map(this.toPlate) ?? [];
+    return this.ideas.filter(({ idea: { blade, wide } }) => !cuts.some((c) => sameSpot(c.at, blade.at, Math.max(wide, wideOf(c.at, c.seam ?? [])))));
+  }
+
+  /** Cuts for all suggestions that are still open. */
+  all = (): SplitCut[] => this.left(this.wanted).map(({ idea }) => this.toFile(idea.blade));
+
+  private ideaAt(at: Point) {
+    const reach = fingers() ? 28 : 16;
+    const near = this.ideas.filter(({ badge }) => badge && Math.hypot(badge.x - at.x, badge.y - at.y) < reach);
+    return near.sort((a, b) => Math.hypot(a.badge!.x - at.x, a.badge!.y - at.y) - Math.hypot(b.badge!.x - at.x, b.badge!.y - at.y))[0]?.idea ?? null;
+  }
+
+  private light(idea: Suggested | null) {
+    if (idea === this.lit) return;
+    this.lit = idea;
+    for (const i of this.ideas) i.thread.mark(i.idea === idea);
+    this.viewer.canvas.style.cursor = idea ? 'pointer' : this.cursor;
+    this.viewer.invalidate();
+  }
+
+  /** The same cut along a line that hides better, or null when there is none close to it. */
+  async hide(cut: SplitCut): Promise<Pick<SplitCut, 'at' | 'normal' | 'seam'> | null> {
+    const cuts = this.wanted?.cuts.filter((c) => c.id !== cut.id).map(this.toPlate) ?? [];
+    const { found } = await this.ask<'found'>({ type: 'hide', blade: this.toPlate(cut), cuts });
+    if (!found) return null;
+    const { at, normal, seam } = this.toFile(found.blades[0]);
+    return { at, normal, seam };
+  }
+
+  /** Puts lines in front of the surface before each picture. */
+  before(strength: number, pixel: number) {
+    this.show?.setStrength(strength);
+    this.pixel = pixel;
+    const { clientWidth: w, clientHeight: h } = this.viewer.canvas;
+    const sight = this.viewer.sightAt({ x: w / 2, y: h / 2 });
+    // The share of the way to the eye that a pixel is worth.
+    const share = 0.54 / Math.max(h, 1);
+    this.thread.place([0, 0, 0], sight, share, pixel);
+    const open = new Set(this.left(this.wanted).map((i) => i.idea));
+    for (const { idea, thread } of this.ideas) {
+      thread.group.visible = open.has(idea) && !this.drawn && this.dots?.dots.held == null;
+      thread.place(this.show?.offsets[idea.part] ?? [0, 0, 0], sight, share, pixel);
+    }
   }
 
   /** A plane through everything, halving the largest part across its longest side. */
@@ -414,6 +584,9 @@ export class Splitter implements Guest {
   }
 
   onHover(at: Point | null) {
+    const idea = at && this.ideaAt(at);
+    this.light(idea);
+    if (idea) at = null;
     this.pointer = at;
     if (at) return this.look();
     this.hover = null;
@@ -421,13 +594,72 @@ export class Splitter implements Guest {
   }
 
   onTap(at: Point) {
+    const idea = this.ideaAt(at);
+    if (idea) {
+      this.light(null);
+      return this.offer({ blades: [idea.blade], lines: [], part: 0 }, 'limb');
+    }
+    if (this.tool === 'seam') return void (this.viewer.touch(at) && this.events.onMiss('seam'));
     if (this.tool === 'draw') return this.events.onMiss('draw');
     if (this.tool !== 'limb' || !this.worker) return;
     this.pointer = null;
     this.find(at).then((found) => this.offer(found, 'limb'), () => {});
   }
 
+  starts = (at: Point) => this.tool !== 'seam' || this.viewer.touch(at) !== null;
+
+  /** Follows a line that is drawn on the model, and shows where the seam would go. */
+  private onSeam(from: Point, to: Point | null, done: boolean) {
+    if (!to || !this.worker) {
+      this.drawn = null;
+      this.thread.clear();
+      return this.viewer.invalidate();
+    }
+    const first = { x: from.x, y: from.y };
+    if (this.drawn?.first.x !== first.x || this.drawn.first.y !== first.y) {
+      const start = this.viewer.touch(first);
+      this.drawn = { first, last: first, line: start ? [start] : [], busy: false, late: false };
+    }
+    const { drawn } = this, { last } = drawn!;
+    const steps = Math.ceil(Math.hypot(to.x - last.x, to.y - last.y) / 5);
+    for (let i = 1; i <= steps; i++) {
+      const at = this.viewer.touch({ x: last.x + ((to.x - last.x) * i) / steps, y: last.y + ((to.y - last.y) * i) / steps });
+      if (at) drawn!.line.push(at);
+    }
+    drawn!.last = to;
+    if (!done) return this.trace(drawn!);
+    this.drawn = null;
+    const { way } = this.viewer.sightAt({ x: (first.x + to.x) / 2, y: (first.y + to.y) / 2 });
+    this.ask<'found'>({ type: 'seam', line: drawn!.line, reach: this.reachOf(), way }).then(
+      ({ found }) => {
+        if (this.gone || this.drawn) return;
+        if (found) this.thread.set(found.blades[0].seam!.flat(), true);
+        else this.thread.clear();
+        this.viewer.invalidate();
+        this.offer(found, 'seam');
+      },
+      () => {},
+    );
+  }
+
+  private trace(drawn: NonNullable<Splitter['drawn']>) {
+    if (drawn.busy) return void (drawn.late = true);
+    drawn.busy = true;
+    drawn.late = false;
+    this.ask<'traced'>({ type: 'trace', line: drawn.line, reach: this.reachOf() }).then(
+      ({ line }) => {
+        drawn.busy = false;
+        if (this.drawn !== drawn) return;
+        this.thread.set(line, false);
+        this.viewer.invalidate();
+        if (drawn.late) this.trace(drawn);
+      },
+      () => {},
+    );
+  }
+
   onLine(from: Point, to: Point | null, done: boolean) {
+    if (this.tool === 'seam') return this.onSeam(from, to, done);
     this.line = to && !done ? { from: { x: from.x, y: from.y }, to } : null;
     this.viewer.invalidate();
     if (!to || !done || !this.worker || Math.hypot(to.x - from.x, to.y - from.y) < 12) return;
@@ -500,7 +732,28 @@ export class Splitter implements Guest {
       path.lineTo(line.to.x, line.to.y);
       stroke(path);
     }
+    for (const item of this.ideas) {
+      item.badge = item.thread.group.visible ? this.badgeOf(item.idea) : null;
+      if (item.badge) plus(ctx, item.badge, item.idea === this.lit);
+    }
+    this.dots?.dots.paint(ctx, (p) => viewer.spot(p));
     ctx.restore();
+  }
+
+  /** Where the badge of a suggestion goes: in the middle of the part of its line that can be seen. */
+  private badgeOf({ line, part }: Suggested): Point | null {
+    const offset = this.show?.offsets[part] ?? [0, 0, 0], count = 24;
+    const seen = Array.from({ length: count }, (_, i) => {
+      const k = Math.floor(((i / count) * line.length) / 3) * 3;
+      return this.viewer.spot([line[k], line[k + 1], line[k + 2]], offset);
+    });
+    let best = -1, most = 0;
+    for (let i = 0; i < count; i++) {
+      let n = 0;
+      while (n < count && seen[(i + n) % count]) n++;
+      if (n > most) [most, best] = [n, i];
+    }
+    return best < 0 ? null : seen[(best + (most >> 1)) % count];
   }
 
   dispose() {
@@ -509,11 +762,29 @@ export class Splitter implements Guest {
     this.close(new Error('Closed.'));
     this.adjust(null);
     this.viewer.setGuest(null);
+    this.forget();
+    this.thread.dispose();
     if (!this.show) return;
     this.viewer.setStandIn(null, false);
     this.viewer.reframe();
     this.show.dispose();
   }
+}
+
+function plus(ctx: CanvasRenderingContext2D, { x, y }: Point, lit: boolean) {
+  ctx.beginPath();
+  ctx.arc(x, y, lit ? BADGE + 2 : BADGE, 0, Math.PI * 2);
+  ctx.fillStyle = lit ? '#ffd84a' : '#fff';
+  ctx.fill();
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = '#0c221e';
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x - 5, y);
+  ctx.lineTo(x + 5, y);
+  ctx.moveTo(x, y - 5);
+  ctx.lineTo(x, y + 5);
+  ctx.stroke();
 }
 
 /** How far a plane has to reach to stand out around what it cut. */

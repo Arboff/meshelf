@@ -125,3 +125,29 @@ export const cat: Shape = soft(
   rod([-50, 0, 52], [-54, 0, 74], 3.6, 2.8),
 );
 export const catMesh = (step = 1.2) => mesh(cat, [-64, -20, -4], [62, 20, 80], step);
+
+const both = (shapes: (side: number) => Shape[]) => [...shapes(1), ...shapes(-1)];
+/** A standing figure, 98 mm tall, with creases at its neck, shoulders and hips. It looks to -y. */
+export const figure: Shape = soft(
+  2.2,
+  rod([0, 0, 47], [0, 0, 66], 10, 12),
+  rod([0, 0, 72], [0, 0, 80], 4.6),
+  ball([0, 0, 88], 9.5, [1, 1, 1.1]),
+  ...both((s) => [
+    rod([s * 15, 0, 69], [s * 27, 1, 52], 5.2, 4.2),
+    rod([s * 27, 1, 52], [s * 31, -7, 37], 4.1, 3.4),
+    ball([s * 31.5, -8, 33], 4.4),
+    rod([s * 6, 0, 45], [s * 9, 0, 24], 6.6, 5),
+    rod([s * 9, 0, 24], [s * 10, 1, 4], 4.9, 4.2),
+    ball([s * 10, -4, 3], 5, [1, 1.8, 1]),
+  ]),
+);
+export const figureMesh = (step = 1.5) => mesh(figure, [-40, -18, -4], [40, 18, 102], step);
+
+/** A bear of eight closed bodies pushed into each other, the way many models are put together. */
+export const bearMesh = (step = 1.7) =>
+  [
+    ball([0, 0, 32], 20, [1, 1, 1.2]),
+    ball([0, 0, 64], 14),
+    ...both((s) => [rod([s * 12, 0, 18], [s * 15, 0, 1], 6.5), rod([s * 16, 0, 47], [s * 32, 0, 36], 5), ball([s * 10, 0, 75], 5)]),
+  ].flatMap((shape) => mesh(shape, [-42, -24, -8], [42, 24, 84], step));

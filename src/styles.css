@@ -2010,6 +2010,23 @@ progress::-moz-progress-bar {
   font-weight: 700;
   line-height: 1;
 }
+.ideas {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  padding: 12px 14px 14px;
+  border: 1px dashed var(--soft);
+  border-radius: var(--r);
+}
+.ideas p {
+  color: var(--soft);
+  font-size: 15px;
+}
+.ideas b {
+  display: block;
+  color: var(--ink);
+  font-size: 17px;
+}
 .cut-editor {
   grid-column: 1 / -1;
   display: grid;

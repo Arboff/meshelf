@@ -91,9 +91,24 @@ export interface ViewerEvents {
   onTurn?: (orientation: [number, number, number, number], done: boolean) => void;
 }
 
+/** Things on the stage to get hold of. */
+export interface Grips<G> {
+  readonly group: Group;
+  /** The one closest to a point on screen, if there is one within reach. */
+  over(at: Point, reach: number, project: (p: Vector3) => Point | null): G | null;
+  /** Marks the one under the pointer. Returns whether that changed anything. */
+  light(grip: G | null): boolean;
+  grab(grip: G, ray: Ray): void;
+  drag(ray: Ray, step?: number): { move: Vector3; turn: Quaternion };
+  release(): void;
+  /** Gets the size of a pixel. */
+  fit(pixel: number): void;
+}
+
 /** Handles on the stage, and what to do when one is dragged. Both values count from where it was grabbed. */
 export interface Dragging {
-  handles: Handles;
+  /** Whatever comes out of `over` goes back in. */
+  handles: Grips<any>;
   /** Turns go in steps of this many degrees. */
   step?: number;
   onGrab(): void;
@@ -125,10 +140,17 @@ export interface Guest {
   draws: boolean;
   onTap(at: Point): void;
   onHover(at: Point | null): void;
+  /** Whether a line can start at a point. Where it cannot, dragging turns the model. */
+  starts?(at: Point): boolean;
   /** `to` is null when the line was given up. */
   onLine(from: Point, to: Point | null, done: boolean): void;
-  /** How strong the lines of a mesh should be, so that a fine one does not turn into a solid colour. */
-  mesh?(strength: number): void;
+  /** What it adds to the stage. */
+  readonly group?: Group;
+  /**
+   * Comes before every picture. `strength` is how strong the lines of a mesh should be, so that a fine one does not
+   * turn into a solid colour, and `pixel` the size of a pixel in millimetres.
+   */
+  before?(strength: number, pixel: number): void;
   /** Draws on top of the picture. Not used for pictures that are saved. */
   paint(ctx: CanvasRenderingContext2D): void;
 }
@@ -301,6 +323,7 @@ export class Viewer {
       if (this.held) this.fitted = false;
     });
 
+    this.canvas.addEventListener('pointerdown', this.onStart, { capture: true });
     this.canvas.addEventListener('pointerdown', this.onDown);
     this.canvas.addEventListener('pointermove', this.onMove);
     this.canvas.addEventListener('pointerup', this.onUp);
@@ -722,12 +745,50 @@ export class Viewer {
   }
 
   setGuest(guest: Guest | null) {
+    if (this.guest?.group) this.scene.remove(this.guest.group);
+    if (guest?.group) this.scene.add(guest.group);
     this.guest = guest;
-    const draws = guest?.draws === true;
-    this.controls.mouseButtons = { LEFT: draws ? null : MOUSE.ROTATE, MIDDLE: MOUSE.DOLLY, RIGHT: draws ? MOUSE.ROTATE : MOUSE.PAN };
-    this.controls.touches = { ONE: draws ? null : TOUCH.ROTATE, TWO: draws ? TOUCH.DOLLY_ROTATE : TOUCH.DOLLY_PAN };
+    this.drawing(guest?.draws === true);
     this.canvas.style.cursor = guest ? guest.cursor : this.tool ? 'crosshair' : '';
     this.invalidate();
+  }
+
+  /** Chooses what one finger or the left button does: draw a line, or turn the model. */
+  private drawing(draws: boolean) {
+    const always = this.guest?.draws === true;
+    this.controls.mouseButtons = { LEFT: draws ? null : MOUSE.ROTATE, MIDDLE: MOUSE.DOLLY, RIGHT: always ? MOUSE.ROTATE : MOUSE.PAN };
+    this.controls.touches = { ONE: draws ? null : TOUCH.ROTATE, TWO: always ? TOUCH.DOLLY_ROTATE : TOUCH.DOLLY_PAN };
+  }
+
+  /** Comes before the camera hears of it. */
+  private onStart = (event: PointerEvent) => {
+    if (this.press || !this.guest?.draws || !this.guest.starts) return;
+    const at = this.at(event);
+    this.begins = this.guest.starts(at) || this.gripAt(at, event) !== null;
+    this.drawing(this.begins);
+  };
+  /** Whether the line that is being drawn started where it can. */
+  private begins = true;
+
+  /** The first thing a line of sight meets, above the plate. */
+  meet(ray: Ray): Vec3 | null {
+    const hit = this.surfaceOn(ray);
+    return hit && tuple(this.root.localToWorld(hit.point));
+  }
+
+  /** The place on the model at a point of the picture, above the plate. */
+  touch({ x, y }: Point): Vec3 | null {
+    return this.meet(this.rayAt(x, y));
+  }
+
+  /** Where a point on the model is in the picture, or null when something is in front of it. `offset` is how far it was moved from its place. */
+  spot(point: Vec3, offset: Vec3 = [0, 0, 0]): Point | null {
+    const moved = new Vector3(...point).add(new Vector3(...offset)), at = this.project(tuple(moved));
+    if (!at) return null;
+    const ray = this.rayAt(at.x, at.y);
+    ray.origin.sub(new Vector3(...offset));
+    const hit = this.meet(ray);
+    return !hit || new Vector3(...hit).sub(new Vector3(...point)).dot(ray.direction) > -this.radius * 0.012 ? at : null;
   }
 
   /** Where a point above the plate is in the picture, or null when it is behind the camera. */
@@ -1012,7 +1073,7 @@ export class Viewer {
     this.dragging?.handles.fit(pixel);
     const strength = Math.min(1, Math.max(0.12, (this.edge * this.mm) / pixel / 14));
     this.wireMaterial.opacity = strength * (this.look?.display === 'mesh' ? 0.6 : 0.9);
-    this.guest?.mesh?.(strength);
+    this.guest?.before?.(strength, pixel);
     this.uniforms.uLayer.value = this.layered ? Math.max(this.layerHeight, pixel * 4.5) : 0;
     // Seen from below, the plate would hide the part.
     const above = camera === this.perspective ? camera.position.z > 0 : this.direction.z > -0.001;
@@ -1179,10 +1240,11 @@ export class Viewer {
     this.camera.setViewOffset(w, h, shift.x + part.x, shift.y + part.y, part.w, part.h);
     this.prepareCamera();
     this.renderer.shadowMap.needsUpdate = true;
-    const handles = this.dragging?.handles.group;
-    if (handles) handles.visible = false;
+    // Handles and lines to click on are not part of the picture.
+    const tools = [this.dragging?.handles.group, this.guest?.group].filter((g) => g?.visible);
+    for (const group of tools) group!.visible = false;
     this.renderer.render(this.scene, this.camera);
-    if (handles) handles.visible = true;
+    for (const group of tools) group!.visible = true;
     use();
     this.renderer.setPixelRatio(ratio);
     this.renderer.setSize(w, h, false);
@@ -1310,9 +1372,10 @@ export class Viewer {
   }
 
   /** First visible surface under a screen point, in file coordinates. */
-  private surfaceAt(x: number, y: number): { point: Vector3; normal: Vector3; face: number } | null {
+  private surfaceAt = (x: number, y: number) => this.surfaceOn(this.rayAt(x, y));
+
+  private surfaceOn(world: Ray): { point: Vector3; normal: Vector3; face: number } | null {
     if (!this.bvh) return null;
-    const world = this.rayAt(x, y);
     const inverse = this.root.matrixWorld.clone().invert();
     const ray = new Ray(world.origin.clone().applyMatrix4(inverse), world.direction.clone().transformDirection(inverse));
     let hit: Intersection | null;
@@ -1534,7 +1597,7 @@ export class Viewer {
     if (this.press) {
       // A second finger means zooming, not picking.
       clearTimeout(this.press.timer);
-      if (this.guest?.draws && this.press.moved) this.guest.onLine(this.press, null, true);
+      if (this.guest?.draws && this.press.moved && !this.press.given) this.guest.onLine(this.press, null, true);
       this.press.moved = true;
       this.press.given = true;
       this.endLoupe();
@@ -1542,7 +1605,7 @@ export class Viewer {
     }
     if (event.button !== 0) return;
     const { x, y } = this.at(event);
-    const press = { id: event.pointerId, x, y, moved: false, given: false, timer: 0 };
+    const press = { id: event.pointerId, x, y, moved: false, given: this.guest?.starts !== undefined && !this.begins, timer: 0 };
     this.press = press;
     if (event.pointerType === 'mouse' || !this.tool) return;
     press.timer = window.setTimeout(() => {

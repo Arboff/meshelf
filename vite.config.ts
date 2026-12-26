@@ -13,7 +13,7 @@ function compressed(): Plugin {
     configResolved: (config) => void (out = path.resolve(config.root, config.build.outDir)),
     closeBundle() {
       for (const entry of readdirSync(out, { recursive: true, withFileTypes: true })) {
-        if (!entry.isFile() || !/\.(js|css|html|svg|json|webmanifest|exr)$/.test(entry.name)) continue;
+        if (!entry.isFile() || !/\.(js|css|html|svg|json|webmanifest|exr|wasm)$/.test(entry.name)) continue;
         const file = path.join(entry.parentPath, entry.name);
         const data = readFileSync(file);
         if (data.length < 1000) continue;
